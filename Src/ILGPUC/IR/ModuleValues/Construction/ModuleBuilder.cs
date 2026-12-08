@@ -1005,6 +1005,8 @@ partial class ModuleBuilder : IGenerationObject
         var usesSet = new GlobalValueSet(Generation, totalNumValues);
         foreach (var method in orderedMethods)
         {
+            try
+            {
 #if DEBUG
             try
             {
@@ -1044,6 +1046,12 @@ partial class ModuleBuilder : IGenerationObject
                 throw new InvalidOperationException(sb.ToString(), ex);
             }
 #endif
+            }
+            catch (Exception ex)
+            {
+                DiagUnsealed(method, ex);
+                throw;
+            }
         }
 
         // Remove unused globals (implicit DCE)
@@ -1075,6 +1083,60 @@ partial class ModuleBuilder : IGenerationObject
             entryPointHandle);
 
         return Module;
+    }
+
+    // [DIAG-UNSEALED] On a ComputeUses crash, locate the unsealed value and
+    // print every value in the method that references it (phis, branches).
+    private static void DiagUnsealed(Method method, Exception ex)
+    {
+        try
+        {
+            var first = ex.ToString().Split('\n')[0];
+            Console.Error.WriteLine("[DIAG-UNSEALED] " + first);
+
+            // The unsealed value may not be in the method's block collection
+            // (unreachable blocks are excluded at seal time), so scan for any
+            // operand that is an unsealed block and print its referrers.
+            int refs = 0;
+            int collCount = 0;
+            foreach (var block in method.Blocks)
+            {
+                collCount++;
+                if (!block.IsSealed && refs < 25)
+                    Console.Error.WriteLine($"[DIAG-UNSEALED] block in collection is unsealed: {block.ToReferenceString()}");
+                foreach (var (v, _) in block.BasicBlockValues)
+                {
+                    foreach (var op in v.Values)
+                    {
+                        if (op is BasicBlock ob && !ob.IsSealed && refs < 25)
+                        {
+                            refs++;
+                            Console.Error.WriteLine(
+                                $"[DIAG-REF] {v.GetType().Name}:{v.ToReferenceString()} in {block.ToReferenceString()} -> unsealed {ob.ToReferenceString()} gen={ob.Generation}");
+                        }
+                    }
+                    if (refs >= 25)
+                        break;
+                }
+                if (block.TerminationValue is not null)
+                {
+                    foreach (var op in block.TerminationValue.Values)
+                    {
+                        if (op is BasicBlock ob && !ob.IsSealed && refs < 25)
+                            Console.Error.WriteLine(
+                                $"[DIAG-REF] term:{block.TerminationValue.ToReferenceString()} in {block.ToReferenceString()} -> unsealed {ob.ToReferenceString()} gen={ob.Generation}");
+                    }
+                }
+                if (refs >= 25)
+                    break;
+            }
+            Console.Error.WriteLine($"[DIAG-UNSEALED] method={method.ToReferenceString()} collectionCount={collCount} refsPrinted={refs}");
+            Console.Error.Flush();
+        }
+        catch (Exception inner)
+        {
+            Console.Error.WriteLine("[DIAG-UNSEALED] diag itself failed: " + inner.Message);
+        }
     }
 
     #endregion

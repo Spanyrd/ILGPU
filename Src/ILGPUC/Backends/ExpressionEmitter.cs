@@ -1209,6 +1209,18 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
     /// </summary>
     private Emitted EmitMethodCall(MethodCall call)
     {
+        // A call whose target has no body can never be realized in the emitted
+        // source: there is no definition to accompany the call site, so the
+        // generated code would reference an undefined identifier and fail to
+        // compile. Report the untranslated method instead of silently emitting
+        // a call to a symbol that was never defined.
+        if (call.Target.Count == 0)
+            throw new NotSupportedException(
+                $"Cannot emit a call to '{call.Target.Name}' because the method " +
+                "has no body. The frontend marked it as external (its translation " +
+                "failed or it was never translated), so no definition exists to " +
+                "embed at this call site.");
+
         var funcName = context.GetValueName(call.Target);
         var sb = new StringBuilder();
         sb.Append(funcName);

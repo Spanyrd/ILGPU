@@ -280,6 +280,19 @@ class MethodBuilder : PureValueBuilder
         var basicBlock = new BasicBlock(GetInitializer(location), name);
         var builder = CreateBasicBlockBuilder(basicBlock, oldBlock);
 
+        if (name == "Entry" && _blocks.Count > 0)
+        {
+            System.Console.Error.WriteLine(
+                $"[DIAG-ENTRY] creating Entry block for method={Method.ToReferenceString()} " +
+                $"registryCount={_blocks.Count} oldBlock={(oldBlock?.ToReferenceString() ?? "null")}");
+            var st = new System.Diagnostics.StackTrace(1, false);
+            for (int fi = 0; fi < st.FrameCount && fi < 14; fi++)
+            {
+                var fr = st.GetFrame(fi);
+                System.Console.Error.WriteLine($"[DIAG-ENTRY]   #{fi} {fr.GetMethod()?.DeclaringType?.FullName}.{fr.GetMethod()?.Name}:{fr.GetFileLineNumber()}");
+            }
+        }
+
         _blocks.Add(builder.BasicBlock, builder);
         return builder;
     }
@@ -422,6 +435,35 @@ class MethodBuilder : PureValueBuilder
             BasicBlock.SuccessorsProvider<Forwards>,
             Forwards>(_blocks.Count);
         var exitBlock = allBlocks.FindExitBlock();
+
+        // [DIAG-BLOCK] report blocks created in this transform but unreachable from entry
+        {
+            var reachable = new System.Collections.Generic.HashSet<BasicBlock>();
+            foreach (var b in allBlocks)
+                reachable.Add(b);
+            int dangling = 0;
+            foreach (var kv in _blocks)
+            {
+                if (!reachable.Contains(kv.Key))
+                {
+                    dangling++;
+                    if (dangling <= 10)
+                        System.Console.Error.WriteLine(
+                            $"[DIAG-BLOCK] method={Method.ToReferenceString()} DANGLING {kv.Key.ToReferenceString()} gen={kv.Key.Generation}");
+                }
+            }
+            if (dangling > 0)
+            {
+                var entry = EntryBuilder.BasicBlock;
+                bool inReg = false;
+                foreach (var kv in _blocks)
+                    if (kv.Key == entry)
+                        inReg = true;
+                System.Console.Error.WriteLine(
+                    $"[DIAG-BLOCK] method={Method.ToReferenceString()} dangling={dangling} total={_blocks.Count} " +
+                    $"entry={entry.ToReferenceString()} entryInReachable={reachable.Contains(entry)} entryInRegistry={inReg}");
+            }
+        }
 
         // Seal all reachable blocks
         foreach (var block in allBlocks)

@@ -286,10 +286,17 @@ sealed class ILFrontend
         // rule. Used by round-3 derisking tests.
         if (name is not null && _cache is not null
             && _cache.ForcedNonWalkableAssemblyNames.Contains(name))
+        {
+            Console.Error.WriteLine($"[WALK] {name}: forced-non-walkable");
             return false;
+        }
         if (name is not null && _entryWalkableNames is not null
             && _entryWalkableNames.Contains(name))
+        {
+            Console.Error.WriteLine($"[WALK] {name}: entry-relative (direct reference)");
             return true;
+        }
+        Console.Error.WriteLine($"[WALK] {name}: falling through to absolute rules");
         return _cache?.IsAbsolutelyWalkable(assembly)
             ?? (name is not null
                 && ILFrontendCache.AlwaysWalkableNames.Contains(name));
@@ -802,11 +809,14 @@ sealed class ILFrontend
                 codeGenerator.GenerateCode();
                 methodBuilder.Seal();
             }
-            catch (Exception) when (!isEntryPoint)
+            catch (Exception ex) when (!isEntryPoint)
             {
                 // Transitively called methods may use types unsupported in GPU IR
                 // or hit other compilation issues. Mark them as external and
                 // continue.
+                Console.Error.WriteLine(
+                    $"[CODEGEN-FAIL] {method.DeclaringType?.Name}.{method.Name}");
+                Console.Error.WriteLine(ex.ToString());
                 methodBuilder.Method.AddFlags(MethodFlags.External);
             }
         }

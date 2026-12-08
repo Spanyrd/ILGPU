@@ -9,12 +9,23 @@
 // Source License. See LICENSE.txt for details.
 // ---------------------------------------------------------------------------------------
 
+using System;
 using ILGPUC.Frontend;
 using ILGPUC.IR.BasicBlockValues;
 using ILGPUC.IR.ModuleValues;
 using MethodImplAttributes = System.Reflection.MethodImplAttributes;
 
 namespace ILGPUC.IR.Transformations;
+
+/// <summary>
+/// Temporary diagnostic switch for tracing inliner decisions. Enabled by setting
+/// <c>QL_ILINLINE_TRACE=1</c> in the environment.
+/// </summary>
+internal static class DiagnosticEnvironment
+{
+    public static bool Enabled { get; } =
+        Environment.GetEnvironmentVariable("QL_ILINLINE_TRACE") == "1";
+}
 
 /// <summary>
 /// Represents a function inliner.
@@ -84,6 +95,13 @@ sealed class Inliner(TransformationArgs args) : Transformation(args)
                 && call.Target.Count > 0
                 && call.Target.EntryBlock is not null)
                 transform.SpecializeMethodCall(call);
+            else if (DiagnosticEnvironment.Enabled)
+                Console.Error.WriteLine(
+                    $"[INLINE-SKIP] {call.Target.Name}: " +
+                    $"IsInline={call.Target.IsInline} " +
+                    $"Count={call.Target.Count} " +
+                    $"Entry={(call.Target.EntryBlock is null ? "null" : "present")} " +
+                    $"mode={Properties.InliningMode}");
         });
     }
 }
