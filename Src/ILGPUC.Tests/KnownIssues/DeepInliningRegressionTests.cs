@@ -43,7 +43,7 @@ public sealed class DeepInliningRegressionTests : BackendTestBase
     /// the inliner into a deep chaining history. The merge that reunites the
     /// folded arms must cite only blocks the seal actually registered.
     /// </summary>
-    [Fact]
+    [SkippableFact]
     public Task ComplexCombination_KernelCompilesWithoutOrphanBlocks()
     {
         var kernel = GetKernel(
@@ -57,7 +57,7 @@ public sealed class DeepInliningRegressionTests : BackendTestBase
     /// Three levels of nested helper calls, deep enough that a missed block
     /// registration surfaces as a phi citing a block no successor list names.
     /// </summary>
-    [Fact]
+    [SkippableFact]
     public Task TripleNested_KernelCompilesWithoutOrphanBlocks()
     {
         var kernel = GetKernel(

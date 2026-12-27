@@ -72,7 +72,7 @@ Not backend knobs — these live in `ILGPUC.Tests` and affect no shipped compile
 
 | Variable | Effect |
 |----------|--------|
-| `ILGPU_DEBUG_ARTIFACTS` | `1` writes the generated GPU source and the generated C# wrapper to `/tmp/ilgpuc_debug/` (`ILGPUC.Tests/Framework/ProgramBuilder.cs`). Filenames carry the PID and a GUID so concurrent tests cannot collide — which means every run adds new files and the directory grows without bound; clean it manually. The GPU-source dump is stamped `.metal` for EVERY backend, so a CUDA or CPU run leaves CUDA/C# source in a file named `*.metal`. The path is POSIX-hardcoded: on Windows the leading `/` binds to the current drive, so artifacts land in `<drive>:\tmp\ilgpuc_debug\` instead of `/tmp`. |
+| `ILGPU_DEBUG_ARTIFACTS` | `1` writes the generated GPU source and the generated C# wrapper to `/tmp/ilgpuc_debug/` (`ILGPUC.Tests/Framework/ProgramBuilder.cs`). Filenames carry the PID and a GUID so concurrent tests cannot collide — which means every run adds new files and the directory grows without bound; clean it manually. The GPU-source dump is stamped with the backend's own extension (`.metal`, `.cu`, `.hip`, `.cl`, or `.cs` for CPU), matching the input filenames the native compilers expect. No CI job exports this variable, so capturing artifacts from a CI run requires exporting it yourself. The path is POSIX-hardcoded: on Windows the leading `/` binds to the current drive, so artifacts land in `<drive>:\tmp\ilgpuc_debug\` instead of `/tmp`. |
 
 ## Project Structure
 
@@ -136,7 +136,9 @@ Four test layers in `ILGPUC.Tests/`:
 
 4. **Integration Tests** (`IntegrationTests/`) — End-to-end MSBuild integration. Materialize a real standalone `.csproj` from a template under `IntegrationProjects/`, run `dotnet build` against it as a subprocess, inspect the artifacts produced by `Src/ILGPUC/build/ILGPU.Kernels.targets` (`obj/.../ilgpu/{manifest.txt,args.rsp,rewritten/,generated/}`), and execute the resulting binary verifying stdout. The closest analog to "what a downstream user gets" — exercises the `ilgpuc build` CLI, the `.targets` file, the `<Compile Remove>` source-swapping, and the rewritten launch sites end-to-end. Two test classes:
    - `MsBuildIntegrationTests` — 8 tests covering happy path, no-kernel projects, multi-kernel projects, backend property override, compile errors, incremental skip / rebuild, `dotnet clean`. Most tests are `[SkippableTheory]` over `BackendType.{CPU,Metal}` with the existing `Availability` skip gates handling missing GPU hardware.
-   - `NuGetIntegrationTests` — 1 NuGet pack/restore smoke test that packs `ILGPU + ILGPUC.Compilers + ILGPUC` into a per-test temp feed, then verifies a consumer project picks up `build/ILGPUC.targets` via auto-import. Run with `dotnet test --filter NuGetIntegrationTests`.
+   - `SampleFamilyIntegrationTests` — 4 tests, each pinning a sample-portability defect such as view-of-struct or generic closure marshalling.
+
+   The packed NuGet packages are covered by `EndToEndTest/run.sh`, not by a test class.
 
    The framework helpers live at `ILGPUC.Tests/Framework/{MsBuildRunner.cs,IntegrationProjectFixture.cs}` — a subprocess wrapper for `dotnet build/clean/pack/restore` and a fixture that materializes templates with token substitution. The fixture leaves the temp working dir in place on test failure so you can inspect `obj/.../ilgpu/` directly.
 
@@ -224,7 +226,7 @@ On Apple Silicon, enable Rosetta in Docker Desktop (`Settings → General`) for 
 
 #### CI uses these images without the HTTP service tier
 
-`.github/workflows/ci.yml` is the canonical CI pipeline (one workflow, sixteen jobs). For the GPU compile-only test jobs, instead of running the CompilerService and reaching it over HTTP, the CI workflow `docker run`s the GHCR-published image directly with the prebuilt test binaries bind-mounted in, and executes `dotnet test --no-build` **inside** the container — where the local `nvcc`/`hipcc`/`ocloc` is on PATH. The test framework's `CompilerManagerFactory` falls back to `LocalCompilerManager`, which finds the compiler at the path `Src/ILGPUC.Compilers/CompilerOptions.cs` expects. No HTTP, no probe, no service tier active in CI — the same images that serve as a remote builder for dev also serve as test runners for CI. See `plans/ci_redesign.md` for the design rationale.
+`.github/workflows/ci.yml` is the canonical CI pipeline (one workflow). For the GPU compile-only test jobs, instead of running the CompilerService and reaching it over HTTP, the CI workflow `docker run`s the GHCR-published image directly with the prebuilt test binaries bind-mounted in, and executes `dotnet test --no-build` **inside** the container — where the local `nvcc`/`hipcc`/`ocloc` is on PATH. The test framework's `CompilerManagerFactory` falls back to `LocalCompilerManager`, which finds the compiler at the path `Src/ILGPUC.Compilers/CompilerOptions.cs` expects. No HTTP, no probe, no service tier active in CI — the same images that serve as a remote builder for dev also serve as test runners for CI. See `plans/ci_redesign.md` for the design rationale.
 
 ## Critical Pitfalls
 
@@ -234,9 +236,9 @@ On Apple Silicon, enable Rosetta in Docker Desktop (`Settings → General`) for 
 **`InlineList<T>` is a struct** (`ILGPU/Util/InlineList.cs`) — never mark as `readonly` field if you mutate it. `readonly` causes defensive copies and silent data loss.
 
 **BasicBlock value iteration:**
-- `block.Values` — starts at `FirstValue`, does NOT include phi values
+- `block.Values` — EVERYTHING: phis, regular values, and the terminator. Seeds from `FirstPhiValue ?? FirstValue`, walks the linked chain across the phi run into the regular values, then appends `TerminationValue` if present. Despite the name it is not restricted to non-phis.
 - `block.PhiValues` — only phi values
-- `block.BasicBlockValues` / `foreach (var v in block)` — includes both phis and regular values
+- `block.BasicBlockValues` / `foreach (var v in block)` — phis and regular values, excluding the terminator
 
 **`PhiValue` layout:** `_values = [arg0, arg1, ..., src0, src1, ...]`. `Count = 2 * NumArguments`. Use `NumArguments` for the number of SSA arguments, not `Count`.
 

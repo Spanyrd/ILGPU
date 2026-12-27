@@ -278,11 +278,15 @@ jobs:
   # Tier 2: CPU gate
   # ===========================================================================
   #
-  # Runs the entire CPU-eligible test surface: IRTests, NonKernelTests,
-  # BackendTests.CPU, ExecutionTests.CPU, IntegrationTests, and the
-  # CompilerService contract tests. Every compile-only job below depends on
-  # this job — a CPU regression here aborts the pipeline before any GPU
-  # image pulls or macOS minutes are spent.
+  # Runs every test that needs no GPU toolchain: IRTests, NonKernelTests, the
+  # whole BackendTests namespace, ExecutionTests.CPU, IntegrationTests,
+  # KnownIssues, PerfTests, and the CompilerService contract tests. BackendTests
+  # is selected in full on purpose: its source-generation and emission suites
+  # for Metal, CUDA, ROCm and OpenCL assert on generated source text and need no
+  # toolchain, so they run here as well as in the compile-only jobs below, which
+  # select only the <Backend>BackendTests classes.
+  # Every compile-only job below depends on this job — a regression here
+  # aborts the pipeline before any GPU image pulls or macOS minutes are spent.
   #
   # Gated behind `build-samples` so a sample compilation regression fails
   # fast and skips the 30-minute CPU test run instead of wasting runner
@@ -332,7 +336,7 @@ jobs:
             --no-build --no-restore \
             --blame-hang-timeout 900s \
             --logger "trx;LogFileName=cpu.trx" \
-            --filter "FullyQualifiedName~IRTests|FullyQualifiedName~NonKernelTests|FullyQualifiedName~ExecutionTests.CPU|FullyQualifiedName~CPUBackendTests|FullyQualifiedName~IntegrationTests"
+            --filter "FullyQualifiedName~IRTests|FullyQualifiedName~NonKernelTests|FullyQualifiedName~ExecutionTests.CPU|FullyQualifiedName~ILGPUC.Tests.BackendTests|FullyQualifiedName~IntegrationTests|FullyQualifiedName~KnownIssues|FullyQualifiedName~PerfTests"
 
       - name: Run ILGPUC.CompilerService.Tests
         run: |

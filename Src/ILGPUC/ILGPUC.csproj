@@ -102,7 +102,7 @@
     <!-- IsPackable gates on the staging dir so plain `dotnet pack Src` skips
          ILGPUC entirely (a metadata-only nupkg without tools/ is broken).
          Src/scripts/pack-ilgpuc.sh sets ILGPUCPackStagingDir which flips
-         this on. The NuGetIntegrationTests test does the same. -->
+         this on. -->
     <IsPackable Condition="'$(ILGPUCPackStagingDir)' != ''">true</IsPackable>
     <IsPackable Condition="'$(ILGPUCPackStagingDir)' == ''">false</IsPackable>
     <PackageId>ILGPUC</PackageId>

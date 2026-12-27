@@ -444,6 +444,11 @@ sealed class ProgramBuilder : DisposeBase
 
         // Debug: dump generated GPU source. Opt-in via ILGPU_DEBUG_ARTIFACTS=1;
         // filenames carry the pid and a guid so concurrent tests cannot collide.
+        //
+        // NO CI JOB SETS THIS VARIABLE, so collecting artifacts from a CI run
+        // means exporting it yourself before invoking dotnet test. Leaving it unset
+        // in CI is deliberate: the dump directory grows without bound and is meant
+        // for interactive forensics, not for a pipeline that shares a runner.
         if (Environment.GetEnvironmentVariable("ILGPU_DEBUG_ARTIFACTS") == "1")
         {
             var dd = "/tmp/ilgpuc_debug";
@@ -451,7 +456,7 @@ sealed class ProgramBuilder : DisposeBase
             File.WriteAllText(
                 Path.Combine(dd,
                     $"{kernelName ?? "kernel"}_{Environment.ProcessId}_" +
-                    $"{Guid.NewGuid():N}.metal"),
+                    $"{Guid.NewGuid():N}{SourceExtension(_backend)}"),
                 compiled.SourceCode);
         }
 
@@ -526,6 +531,35 @@ sealed class ProgramBuilder : DisposeBase
 
         return genResult;
     }
+
+    /// <summary>
+    /// Returns the conventional source-file extension for a backend's generated
+    /// code, used to stamp debug-artifact filenames.
+    /// </summary>
+    /// <remarks>
+    /// The extensions mirror what the native compilers expect as INPUT, so a dump
+    /// can be fed straight to the toolchain: <c>MetalCompiler</c> writes
+    /// <c>input.metal</c>, <c>NvccCompiler</c> writes <c>input.cu</c>, and both
+    /// <c>ClangOpenCLCompiler</c> and <c>OclocCompiler</c> write <c>input.cl</c>.
+    /// Previously every backend was stamped <c>.metal</c>, so a CUDA or CPU run
+    /// deposited CUDA or C# source under a Metal name — actively misleading when
+    /// opening the file.
+    /// <para>
+    /// CPU emits C#, hence <c>.cs</c>. ROCm uses <c>.hip</c>, the input name the hipcc
+    /// path writes.
+    /// </para>
+    /// </remarks>
+    /// <param name="backend">The backend generating the source.</param>
+    /// <returns>An extension including its leading dot.</returns>
+    private static string SourceExtension(BackendType backend) => backend switch
+    {
+        BackendType.Metal => ".metal",
+        BackendType.Cuda => ".cu",
+        BackendType.ROCm => ".hip",
+        BackendType.OpenCL => ".cl",
+        BackendType.CPU => ".cs",
+        _ => ".txt",
+    };
 
     private static MethodInfo[] ResolveKernelMethods(
         Assembly assembly, string[] fullNames)

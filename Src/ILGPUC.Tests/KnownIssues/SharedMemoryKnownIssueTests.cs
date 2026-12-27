@@ -62,7 +62,7 @@ public sealed class SharedMemoryKnownIssueTests : BackendTestBase
     /// boundary instead of producing an opaque internal-compiler error
     /// downstream.
     /// </summary>
-    [Fact]
+    [SkippableFact]
     public void SourceGeneration_SharedMemory1DTiled_RuntimeExtent_Rejected()
     {
         var kernel = GetKernel(
@@ -86,7 +86,7 @@ public sealed class SharedMemoryKnownIssueTests : BackendTestBase
     /// clear <see cref="NotSupportedException"/> at the intrinsic boundary
     /// instead of producing an opaque failure downstream.
     /// </summary>
-    [Fact]
+    [SkippableFact]
     public void SourceGeneration_SharedMemory2D_RuntimeExtent_Rejected()
     {
         var kernel = GetKernel(
@@ -112,7 +112,7 @@ public sealed class SharedMemoryKnownIssueTests : BackendTestBase
     /// now emits a concrete <c>ArrayView2D</c> struct directly from the
     /// intrinsic and compiles cleanly.
     /// </summary>
-    [Fact]
+    [SkippableFact]
     public async Task Build_SharedMemory2D_Succeeds()
     {
         Skip.IfNot(
