@@ -55,6 +55,25 @@ public sealed class CompositeMergeGuardTests
         }
 
         /// <summary>
+        /// The same view merge, reached through a switch on a lane-dependent
+        /// selector.
+        /// </summary>
+        public static void ViewMergeOutOfDivergentSwitchKernel(
+            Index1D index, ArrayView1D<int, Stride1D.Dense> data)
+        {
+            ArrayView1D<int, Stride1D.Dense> chosen;
+            switch (index.X % 4)
+            {
+                case 0: chosen = data.SubView(0, 4); break;
+                case 1: chosen = data.SubView(1, 4); break;
+                case 2: chosen = data.SubView(2, 4); break;
+                default: chosen = data; break;
+            }
+
+            data[index] = chosen[0];
+        }
+
+        /// <summary>
         /// The same divergent merge over primitives, which the Select path blends
         /// per lane and which must keep compiling.
         /// </summary>
@@ -72,7 +91,7 @@ public sealed class CompositeMergeGuardTests
     }
 
     [Fact]
-    public void ViewMerge_UnderDivergentCondition_ThrowsInternalCompilerException()
+    public void ViewMerge_UnderDivergentCondition_ThrowsUnsupportedOperation()
     {
         using var helper = new CompilationHelper(BackendType.CPU);
         var kernel = typeof(CompositeMergeKernels).GetMethod(
@@ -82,13 +101,31 @@ public sealed class CompositeMergeGuardTests
             ?? throw new InvalidOperationException(
                 "Kernel method not found.");
 
-        var exception = Assert.Throws<InternalCompilerException>(() =>
+        var exception = Assert.Throws<NotSupportedException>(() =>
             helper.GetNormalizedIR(kernel, IRDumpPoint.AfterBackendTransforms));
 
         // Pin the diagnostic's shape wording, not any tracked-gap identifier:
         // a reader can tell this apart from an ordinary internal error without
         // depending on a private member name surviving refactors. Fragments
         // mirror GuardCompositeMerge's throw-site message verbatim.
+        Assert.Contains("composite-typed phi", exception.Message);
+        Assert.Contains(
+            "per-lane divergent condition", exception.Message);
+    }
+
+    [Fact]
+    public void ViewMerge_OutOfDivergentSwitch_ThrowsUnsupportedOperation()
+    {
+        using var helper = new CompilationHelper(BackendType.CPU);
+        var kernel = typeof(CompositeMergeKernels).GetMethod(
+            nameof(CompositeMergeKernels.ViewMergeOutOfDivergentSwitchKernel),
+            BindingFlags.Public | BindingFlags.Static)
+            ?? throw new InvalidOperationException(
+                "Kernel method not found.");
+
+        var exception = Assert.Throws<NotSupportedException>(() =>
+            helper.GetNormalizedIR(kernel, IRDumpPoint.AfterBackendTransforms));
+
         Assert.Contains("composite-typed phi", exception.Message);
         Assert.Contains(
             "per-lane divergent condition", exception.Message);

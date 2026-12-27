@@ -227,7 +227,7 @@ sealed class ControlFlowReconstructor(Method method)
     }
 
     /// <summary>
-    /// Reconstructs a loop structure with proper classification (for, while, do-while).
+    /// Reconstructs a loop structure with proper classification (for or while).
     /// </summary>
     private void ReconstructLoop(
         Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
@@ -268,7 +268,7 @@ sealed class ControlFlowReconstructor(Method method)
     }
 
     /// <summary>
-    /// Classifies a loop as for, while, or do-while based on its structure.
+    /// Classifies a loop as for or while based on its structure.
     /// </summary>
     private LoopStatement ClassifyLoop(
         Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
@@ -282,18 +282,8 @@ sealed class ControlFlowReconstructor(Method method)
             condition = header.TerminationCondition;
         }
 
-        // Check if this is a do-while loop (back edge directly to header
-        // without condition check). Detect BEFORE for-loop, because do-while
-        // bodies compute values used after the loop exit, and converting
-        // to for-loop would block-scope those values.
-        bool isDoWhile = loop.BackEdges.Length > 0 &&
-                         loop.BackEdges[0].TerminationKind ==
-                         BlockTerminationKind.Unconditional;
-
         // Self-loop detection: if the header IS a back-edge block, the body
-        // and condition are in the same block. This has do-while semantics
-        // (body runs at least once). Stored in ForLoop for CPU compatibility,
-        // but the GPU emitter uses IsSelfLoop to emit do-while.
+        // and condition are in the same block, so the body runs at least once.
         bool isSelfLoop = false;
         foreach (var be in loop.BackEdges)
         {
@@ -313,17 +303,11 @@ sealed class ControlFlowReconstructor(Method method)
                     isSelfLoop);
         }
 
+        // Every other conditional header is a while loop. That includes the
+        // self-loop of a do-while statement: running the header and then testing
+        // its condition already executes the body before the first test.
         if (condition != null)
-        {
-            // Self-loops have the same do-while semantics as the canonical
-            // multi-block do-while (body executes before the condition is
-            // checked). Emitting them as `while (cond) { body }` is wrong
-            // because `cond` references SSA values defined inside the body.
-            if (isDoWhile || isSelfLoop)
-                return new DoWhileLoop(loop, body, condition, isSelfLoop);
-            else
-                return new WhileLoop(loop, body, condition);
-        }
+            return new WhileLoop(loop, body, condition);
 
         // Default to while loop if no specific pattern is detected
         // Use a constant true condition as a placeholder
@@ -384,7 +368,12 @@ sealed class ControlFlowReconstructor(Method method)
                 continue;
 
             // Check if the update value is a simple increment or decrement
-            if (TryGetStepValue(updateValue, phi, out var stepValue, out var isIncrement))
+            // whose step stays the same in every iteration. The step is evaluated
+            // after the other phi updates, so "a += b" with a loop-carried b would
+            // read the wrong value.
+            if (TryGetStepValue(
+                    updateValue, phi, out var stepValue, out var isIncrement)
+                && IsLoopInvariant(stepValue, loop))
             {
                 return new InductionVariable(phi, initialValue, stepValue, isIncrement);
             }
@@ -453,7 +442,7 @@ sealed class ControlFlowReconstructor(Method method)
     /// Checks whether a value has any transitive use outside the loop.
     /// Follows PureValue chains to find the eventual BBV consumers.
     /// </summary>
-    private static bool HasUsesOutsideLoop(
+    internal static bool HasUsesOutsideLoop(
         Value value,
         Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop)
     {
@@ -532,6 +521,27 @@ sealed class ControlFlowReconstructor(Method method)
     }
 
     /// <summary>
+    /// Checks whether a value has the same result in every loop iteration.
+    /// </summary>
+    private static bool IsLoopInvariant(
+        Value value,
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop)
+    {
+        if (value is PrimitiveValue or Parameter or Global or UndefinedValue)
+            return true;
+        if (value is BasicBlockValue bbv)
+            return !loop.AllMembers.Contains(bbv.BasicBlock);
+        if (value is not PureValue pureValue)
+            return false;
+        foreach (var operand in pureValue.Values)
+        {
+            if (!IsLoopInvariant(operand, loop))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>
     /// Attempts to extract the step value from an update expression.
     /// </summary>
     private static bool TryGetStepValue(
@@ -547,7 +557,7 @@ sealed class ControlFlowReconstructor(Method method)
         // and both emitters spell that as "phi += step" or "phi -= step". Recognising any
         // other operator would therefore discard it and substitute a subtraction, turning
         // "u &= u - 1" into "u -= u - 1" and "i <<= 1" into "i -= 1". Declining here
-        // instead routes the loop to a WhileLoop or DoWhileLoop, where the update stays
+        // instead routes the loop to a WhileLoop, where the update stays
         // inside the body and keeps the operator it was written with.
         if (updateValue is BinaryArithmeticValue arith &&
             arith.Kind is BinaryArithmeticKind.Add or BinaryArithmeticKind.Sub)
@@ -680,7 +690,8 @@ abstract class LoopStatement(
 }
 
 /// <summary>
-/// Represents a simple while loop (condition at the beginning).
+/// Represents a loop whose header computes the condition and then either leaves the
+/// loop or continues with the rest of the body.
 /// </summary>
 sealed class WhileLoop(
     Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
@@ -691,29 +702,6 @@ sealed class WhileLoop(
     /// Returns the loop condition.
     /// </summary>
     public Value Condition { get; } = condition;
-}
-
-/// <summary>
-/// Represents a do-while loop (condition at the end).
-/// </summary>
-sealed class DoWhileLoop(
-    Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
-    ControlFlowStructure body,
-    Value condition,
-    bool isSelfLoop = false) : LoopStatement(loop, body)
-{
-    /// <summary>
-    /// Returns the loop condition.
-    /// </summary>
-    public Value Condition { get; } = condition;
-
-    /// <summary>
-    /// Returns true if the loop header IS the back-edge block (self-loop).
-    /// Self-loop conditions reference SSA values that the back-edge phi
-    /// update would overwrite, so the emitter must capture the condition
-    /// into a temporary before updating the phi variables.
-    /// </summary>
-    public bool IsSelfLoop { get; } = isSelfLoop;
 }
 
 /// <summary>
@@ -742,8 +730,7 @@ sealed class ForLoop(
     /// <summary>
     /// Returns true if the loop header IS the back-edge block (self-loop).
     /// Self-loops have do-while semantics: the body always executes before
-    /// the condition is checked. GPU emitters should emit these as
-    /// <c>do { body } while (condition)</c> instead of
+    /// the condition is checked, so GPU emitters must not use
     /// <c>for (init; condition; step)</c>.
     /// </summary>
     public bool IsSelfLoop { get; } = isSelfLoop;

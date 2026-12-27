@@ -151,8 +151,13 @@ sealed class CLIntrinsicEmitter(CLVendor vendor) : IntrinsicEmitter
         MemoryAddressSpace addressSpace) =>
         type switch
         {
-            ArithmeticBasicValueType.Int32 => $"atomic_add({ptr}, {value})",
-            ArithmeticBasicValueType.Int64 => $"atom_add({ptr}, {value})", // 64-bit extension
+            // Unsigned locations are declared with the signed pointee, and two's
+            // complement addition yields the same bits for either signedness.
+            ArithmeticBasicValueType.Int32 or ArithmeticBasicValueType.UInt32 =>
+                $"atomic_add({ptr}, {value})",
+            // 64-bit extension.
+            ArithmeticBasicValueType.Int64 or ArithmeticBasicValueType.UInt64 =>
+                $"atom_add({ptr}, {value})",
             _ => throw new NotSupportedException(
                 $"Atomic add not supported for type {type} in OpenCL")
         };
@@ -180,8 +185,14 @@ sealed class CLIntrinsicEmitter(CLVendor vendor) : IntrinsicEmitter
         MemoryAddressSpace addressSpace) =>
         type switch
         {
-            ArithmeticBasicValueType.Int32 => $"atomic_cmpxchg({ptr}, {compare}, {value})",
-            ArithmeticBasicValueType.Int64 => $"atom_cmpxchg({ptr}, {compare}, {value})", // 64-bit extension
+            ArithmeticBasicValueType.Int32 or ArithmeticBasicValueType.UInt32 =>
+                $"atomic_cmpxchg({ptr}, {compare}, {value})",
+            // 64-bit: the cl_khr_int64_base_atomics extension's atom_cmpxchg.
+            // NOT a rename hazard: core atomic_cmpxchg has only 32-bit
+            // overloads, so the atom_-prefixed builtin is the sole 64-bit
+            // spelling OpenCL C defines.
+            ArithmeticBasicValueType.Int64 or ArithmeticBasicValueType.UInt64 =>
+                $"atom_cmpxchg({ptr}, {compare}, {value})",
             _ => throw new NotSupportedException(
                 $"Atomic CAS not supported for type {type} in OpenCL")
         };

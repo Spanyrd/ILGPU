@@ -166,8 +166,12 @@ sealed class ROCmIntrinsicEmitter : IntrinsicEmitter
         ArithmeticBasicValueType type,
         MemoryAddressSpace addressSpace) => type switch
         {
-            ArithmeticBasicValueType.Int32 => $"atomicAdd({ptr}, {value})",
-            ArithmeticBasicValueType.Int64 => $"atomicAdd((unsigned long long*){ptr}, {value})",
+            // Unsigned locations are declared with the signed pointee, and two's
+            // complement addition yields the same bits for either signedness.
+            ArithmeticBasicValueType.Int32 or ArithmeticBasicValueType.UInt32 =>
+                $"atomicAdd({ptr}, {value})",
+            ArithmeticBasicValueType.Int64 or ArithmeticBasicValueType.UInt64 =>
+                $"atomicAdd((unsigned long long*){ptr}, {value})",
             ArithmeticBasicValueType.Float32 => $"atomicAdd({ptr}, {value})",
             ArithmeticBasicValueType.Float64 => $"atomicAdd((double*){ptr}, {value})",
             _ => throw new NotSupportedException(
@@ -198,9 +202,26 @@ sealed class ROCmIntrinsicEmitter : IntrinsicEmitter
         MemoryAddressSpace addressSpace) =>
         type switch
         {
-            ArithmeticBasicValueType.Int32 => $"atomicCAS({ptr}, {compare}, {value})",
-            ArithmeticBasicValueType.Int64 =>
-                $"atomicCAS((unsigned long long*){ptr}, {compare}, {value})",
+            ArithmeticBasicValueType.Int32 or ArithmeticBasicValueType.UInt32 =>
+                $"atomicCAS({ptr}, {compare}, {value})",
+            // Pointee is unsigned long long, so the operands are cast to match:
+            // HIP's overload set keys on the POINTEE type and discards
+            // operand signedness, leaving the raw operands ambiguous to a
+            // reader. The casts preserve the exact bit patterns (same-width
+            // conversions), so CAS semantics are unchanged.
+            // PARENTHESES AROUND EVERY SUBSTITUTED OPERAND ARE LOAD-BEARING:
+            // callers substitute raw expression TEXT, and a unary cast binds
+            // tighter than every binary operator, so an operand that is itself
+            // a binary expression (say "a % b") would reparse as
+            // "(cast a) % b" — a silently different CAS. Deliberately DOCUMENTARY
+            // side effect: casting the pointee to unsigned long long makes the
+            // call RETURN unsigned long long, which assigns into a possibly
+            // signed Int64 lvalue. Bits are preserved identically; the signedness
+            // difference is intentional and overload selection is unaffected.
+            ArithmeticBasicValueType.Int64 or ArithmeticBasicValueType.UInt64 =>
+                $"atomicCAS((unsigned long long*)({ptr}), " +
+                $"(unsigned long long)({compare}), " +
+                $"(unsigned long long)({value}))",
             _ => throw new NotSupportedException(
                 $"Atomic CAS not supported for type {type} in HIP")
         };
@@ -320,15 +341,26 @@ sealed class ROCmIntrinsicEmitter : IntrinsicEmitter
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Mirrors the CUDA mapping: HIP exposes the same block- and device-scoped fence
-    /// intrinsics, and neither one requires the other lanes of the wavefront to
-    /// arrive. HIP has no fence wider than the device scope, so SystemLevel degrades
-    /// to <c>__threadfence()</c>.
+    /// Mirrors the CUDA mapping: HIP exposes the same fence intrinsics, and
+    /// neither the block- nor the device-scoped one requires the other lanes of
+    /// the wavefront to arrive.
+    /// <para>
+    /// SystemLevel maps to <c>__threadfence_system()</c>, extending the ordering
+    /// to host threads and peer devices. HIP documents
+    /// <c>__threadfence_system()</c> as ordering memory accesses for all threads
+    /// in the system, making writes visible to other devices and the host, and
+    /// amd_device_functions.h implements it as
+    /// <c>__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "")</c>. Device scope alone
+    /// would discard a guarantee the platform provides.
+    /// </para>
     /// </remarks>
     public override string EmitMemoryFenceStatement(MemoryBarrierKind kind) =>
-        kind == MemoryBarrierKind.GroupLevel
-            ? "__threadfence_block();"
-            : "__threadfence();";
+        kind switch
+        {
+            MemoryBarrierKind.GroupLevel => "__threadfence_block();",
+            MemoryBarrierKind.SystemLevel => "__threadfence_system();",
+            _ => "__threadfence();"
+        };
 
     #endregion
 

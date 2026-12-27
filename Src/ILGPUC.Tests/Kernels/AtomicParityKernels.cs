@@ -107,14 +107,24 @@ static class AtomicParityKernels
     }
 
     // ------------------------------------------------------------------------
-    // The uint and float kernels below are deliberately internal: kernel
-    // auto-discovery (KernelRegistry) collects public static methods, and
-    // the CUDA / OpenCL intrinsic emitters have no UInt32 (nor float-add)
-    // atomic support, so registering them would fail backend source
-    // generation on those backends. They mirror the uint/float programs
-    // under TestPrograms/AtomicParity, whose execution tests gate per
-    // backend. Promote these to public once the CUDA/OpenCL emitters grow
-    // the matching atomic arms.
+    // The uint and float kernels below are deliberately INTERNAL: kernel
+    // auto-discovery (KernelRegistry) collects PUBLIC static methods only
+    // (KernelRegistry.Discover binds BindingFlags.Public | Static), so an
+    // internal kernel is simply never offered to the backend theories. They
+    // mirror the uint/float programs under TestPrograms/AtomicParity, whose
+    // execution tests gate per backend.
+    //
+    // EACH GROUP HAS ITS OWN GAP, and the reasons are NOT identical:
+    //
+    //   UINT Min/Max — no UInt32 arm in the CUDA, ROCm or OpenCL emitters, so
+    //     registering these would fail source generation on those backends.
+    //     UINT Add has its arm on all three and stays internal with its group.
+    //
+    //   FLOAT add — blocked on OPENCL ONLY. CUDA and ROCm have Float32 arms in
+    //     EmitAtomicAdd, and Metal expresses atomic<float> add in the device
+    //     address space. Making this kernel public fails
+    //     OpenCLBackendTests.SourceGeneration and SourceGeneration_Release, so
+    //     promote it only once CLIntrinsicEmitter grows a Float32 add arm.
     // ------------------------------------------------------------------------
 
     /// <summary>Accumulates <paramref name="value"/> into <c>data[0]</c>.</summary>

@@ -184,6 +184,17 @@ sealed class VectorizationAnalysis
 
         bool diverges = false;
         bool inheritedGuess = false;
+
+        // The guard flag is a SINGLE FIELD serving every nesting level, so each
+        // level must save and restore it. Left unsaved, a nested walk that trips
+        // the cycle guard latches the flag on, and this level's
+        // `inheritedGuess |= _consultHitCycleGuard` then absorbs the INNER
+        // verdict as though the guard had fired beneath THIS block. Consequence:
+        // a block whose own predecessors all walked cleanly is withheld from
+        // _divergenceResults and reported indeterminate forever, because the
+        // contamination travels upward through every ancestor's inheritedGuess.
+        // Restore-on-exit confines the flag to the subtree that raised it.
+        bool priorConsultGuard = _consultHitCycleGuard;
         try
         {
             foreach (var pred in block.Predecessors)
@@ -193,7 +204,8 @@ sealed class VectorizationAnalysis
                 {
                     // Sample the guard flag around the nested consultation: a phi
                     // inside the condition can re-enter this walk and hit the cycle
-                    // guard, and that hit must count as a guess here too.
+                    // guard, and that hit must count as a guess here too. Clearing
+                    // first isolates THIS consultation's hits from ancestors'.
                     _consultHitCycleGuard = false;
                     if (!IsScalar(condition))
                     {
@@ -203,6 +215,9 @@ sealed class VectorizationAnalysis
                     }
                 }
 
+                // The recursive descent re-enters this method, which clears the
+                // flag again at its own sampling site; restoring afterwards keeps
+                // an inner guard hit from leaking into this level's tally.
                 if (ArmConditionsDiverge(pred, out var predGuessed))
                 {
                     diverges = true;
@@ -214,6 +229,7 @@ sealed class VectorizationAnalysis
         finally
         {
             _incomingScanned.Remove(block);
+            _consultHitCycleGuard = priorConsultGuard;
         }
 
         // Cache only conclusions drawn from a complete walk. Anything downstream of

@@ -129,16 +129,55 @@ sealed class MetalLanguageConfiguration : LanguageConfiguration
     /// failure, and returns that local. One overload per address space times
     /// element type combination MSL's atomic types support.
     /// </summary>
-    private static string GetAtomicCasHelpers()
+    /// <remarks>
+    /// VISIBILITY WIDENED PRIVATE TO INTERNAL DELIBERATELY. The retry helper's
+    /// COMPOSITION is this bundle's Metal-specific defence against MSL's WEAK
+    /// compare-exchange (whose failure may be spurious), so it is asserted at
+    /// SOURCE LEVEL by <c>MetalCasRetryEmissionTests</c> rather than inferred
+    /// from a successful compile. Reaching it from that test requires internal
+    /// visibility; the alternative — duplicating the helper text inside the test
+    /// — would let the assertion drift away from the shipped block and certify
+    /// nothing. Widening is preferred over reflection so the test fails to
+    /// compile rather than silently testing a copy.
+    /// <para>
+    /// ABSORB SPURIOUS FAILURES, RETURN ON GENUINE CONTENTION. MSL's weak
+    /// exchange conflates two failure modes: a SPURIOUS failure (the slot still
+    /// held <c>expected</c>) and REAL CONTENTION (another writer moved the
+    /// slot). The loop distinguishes them with <c>observed != expected</c>:
+    /// equal means the failure was spurious, so the weak exchange is called
+    /// again; unequal means genuine contention, and the loop breaks and returns
+    /// the OBSERVED value — exactly what ILGPU's CompareExchange contract
+    /// prescribes for a failed exchange, leaving the retry decision to the
+    /// caller's own loop. Retrying unconditionally instead would livelock on a
+    /// genuine mismatch: <c>expected</c> is a fixed parameter here, so no
+    /// re-attempt can ever succeed. An experimental reshape to that idiom was
+    /// implemented and empirically rejected — it broke
+    /// <c>Metal_InterlockedCasExecutionTests</c> end-to-end runs while this
+    /// discriminating shape passes them.
+    /// </para>
+    /// <para>
+    /// NO RESET STATEMENT INSIDE THE LOOP, AND THAT IS INTENTIONAL. MSL
+    /// specifies that a failed <c>atomic_compare_exchange_*</c> LOADS the
+    /// observed value into the pointer target, so <c>observed</c> is always
+    /// written by the callee, success or failure. Advertising an in-body
+    /// reassignment would imply the callee might not refresh it.
+    /// </para>
+    /// </remarks>
+    internal static string GetAtomicCasHelpers()
     {
         static string Helper(string qualifier, string atomicType, string elementType) =>
             $"inline {elementType} ilgpu_atomic_cas_{qualifier}_{elementType}" +
             $"({qualifier} {atomicType}* atomicObj, " +
             $"{elementType} expected, {elementType} desired) {{\n" +
             $"    {elementType} observed = expected;\n" +
-            $"    atomic_compare_exchange_weak_explicit(atomicObj, " +
+            $"    while (!atomic_compare_exchange_weak_explicit(atomicObj, " +
             $"&observed, desired,\n" +
-            $"        memory_order_relaxed, memory_order_relaxed);\n" +
+            $"        memory_order_relaxed, memory_order_relaxed)) {{\n" +
+            $"        // Spurious failure iff observed still equals expected.\n" +
+            $"        // Real contention means observed changed; exit loop.\n" +
+            $"        if (observed != expected)\n" +
+            $"            break;\n" +
+            $"    }}\n" +
             $"    return observed;\n" +
             "}\n";
 
@@ -148,17 +187,36 @@ sealed class MetalLanguageConfiguration : LanguageConfiguration
         sb.Append("// MSL's atomic_compare_exchange_* family requires a " +
                   "writable pointer to\n");
         sb.Append("// the expected value; these helpers copy it into a local first.\n");
+        // SEMANTIC DROP, NOT DEAD WEIGHT. No float instantiation is emitted
+        // because there is no portable float compare-exchange to wrap: MSL
+        // permits atomic<float> compare-exchange only on the strong flavor and
+        // forbids the bitwise operations, and IEEE-754 makes a value-based
+        // comparison unusable (-0.0 equals +0.0, NaN never equals itself).
+        // Every float CAS is therefore lowered onto an integer exchange over
+        // the raw bits by IR/AtomicBitCast.cs before code generation, so no
+        // generated kernel can ever SELECT a float helper. The integer and
+        // Boolean helpers below are likewise emitted eagerly into every shader
+        // header although individual shaders rarely call all of them — keeping
+        // the header unconditional is simpler than threading call-site
+        // knowledge back into GetHeaderIncludes, and trimming unused helpers
+        // is a KNOWN DEFERRED OPTIMIZATION (tracked separately), not a
+        // principle this exclusion claims to satisfy.
+        //
+        // FEASIBILITY ASSESSED, STILL BLOCKED ON ARCHITECTURE. Usage-gated
+        // emission needs the set of CAS helpers a shader ACTUALLY calls, but
+        // CodeGenerator.GenerateCode emits the header FIRST (step 1 of 5) and
+        // walks method bodies only at step 5, so no call-site knowledge exists
+        // when GetHeaderIncludes is consulted. Bridging the gap means either a
+        // speculative pre-pass over the IR to harvest CAS instantiations, or
+        // deferring the header until after the bodies are walked — both touch
+        // the shared generation order that every backend depends on. Estimated
+        // cost outweighs saving roughly six unused MSL functions in headers
+        // that are typically dominated by the stdlib include.
         foreach (var qualifier in new[] { "device", "threadgroup" })
         {
             sb.Append(Helper(qualifier, "atomic_int", "int"));
             sb.Append(Helper(qualifier, "atomic_uint", "uint"));
             sb.Append(Helper(qualifier, "atomic_bool", "bool"));
-            // MSL admits compare-exchange on atomic<float> in the device
-            // address space only; the threadgroup instantiation fails
-            // semantic analysis, and non-template inline functions are
-            // analyzed even when uncalled, so it must not be emitted.
-            if (qualifier == "device")
-                sb.Append(Helper(qualifier, "atomic<float>", "float"));
         }
         return sb.ToString();
     }

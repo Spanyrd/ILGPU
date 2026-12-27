@@ -435,8 +435,17 @@ sealed class CodePlacement
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void PlaceAllValues()
     {
-        // Process blocks in reverse post order
+        // Every value that is part of a block is placed by that block. A loop header
+        // comes before the body that computes its back-edge values, so without this
+        // step such a value would look orphaned and run a second time in the header.
         var placedSet = Method.CreateSet<BasicBlockValue>();
+        foreach (var block in Method.Blocks)
+        {
+            foreach (var bbValue in block.BasicBlockValues)
+                placedSet.Add(bbValue);
+        }
+
+        // Process blocks in reverse post order
         foreach (var block in Method.Blocks)
         {
             // Estimate capacity: original values + some pure values
@@ -454,7 +463,9 @@ sealed class CodePlacement
     /// </summary>
     /// <param name="block">The source basic block.</param>
     /// <param name="placedBlock">The target placed block.</param>
-    /// <param name="placedSet">The set of placed basic block values.</param>
+    /// <param name="placedSet">
+    /// The basic block values that are part of a block or were placed as orphans.
+    /// </param>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void PlaceBlockValues(
         BasicBlock block,
@@ -466,7 +477,6 @@ sealed class CodePlacement
         {
             PlacePureValueDependencies(bbValue, block, placedBlock);
             placedBlock.Add(bbValue);
-            placedSet.Add(bbValue);
         }
 
         // Ensure all pure values assigned to this block are placed

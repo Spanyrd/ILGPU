@@ -173,7 +173,8 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
         ArithmeticBasicValueType type,
         MemoryAddressSpace addressSpace) =>
         "atomic_exchange_explicit(" +
-        $"{AtomicCast(addressSpace, type, "exchange")}{ptr}, {value}, memory_order_relaxed)";
+        $"{AtomicCast(addressSpace, type, "exchange")}" +
+        $"{ptr}, {value}, memory_order_relaxed)";
 
     /// <inheritdoc/>
     public override string EmitAtomicCAS(
@@ -183,15 +184,52 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
         ArithmeticBasicValueType type,
         MemoryAddressSpace addressSpace)
     {
+        // ORDER MATTERS: the float diagnoses BELOW must precede
+        // ValidateAtomicOperation, which lists Float16 and Float64 among the
+        // types it rejects with the GENERIC atomic-type roster message. Running
+        // the roster check first meant only Float32 ever reached the corrective
+        // text, so a Float64 or Float16 CAS was told "MSL defines atomic_int..."
+        // — a message about the TYPE TABLE rather than about the lowering that
+        // should have removed the node. Diagnosing floats first keeps each width
+        // pointed at the thing that actually explains its fate.
+        //
+        // A float CAS must never arrive here: IR/AtomicBitCast.cs lowers every
+        // float compare-exchange onto an integer exchange over the raw bits at
+        // frontend time, and ExpressionEmitter/EmitAtomicCAS rejects stragglers
+        // by name. Rejecting it here too closes the last door — the header emits
+        // no float helper, so accepting one would interpolate a call to a
+        // function that does not exist and fail as an opaque MSL linker error.
+        //
+        // THE MESSAGE BRANCHES ON WIDTH, because the remedies differ. Float32 and
+        // Float64 HAVE an integer exchange to ride on, so the reader is told the
+        // lowering exists and should have run. Half has NO 16-bit integer
+        // exchange on any backend, so telling it to route through
+        // AtomicBitCast would send it to a helper that throws the same
+        // limitation back — the ceiling must be named instead.
+        if (type is ArithmeticBasicValueType.Float32
+            or ArithmeticBasicValueType.Float64)
+        {
+            throw UnsupportedAtomicOperation("cas", type,
+                "float compare-exchange is lowered onto an integer exchange "
+                + "by AtomicBitCast before code generation; the generated "
+                + "header declares no float compare-exchange helper");
+        }
+
+        if (type == ArithmeticBasicValueType.Float16)
+        {
+            throw UnsupportedAtomicOperation("cas", type,
+                "'Half' has NO emulatable integer exchange at all — no backend "
+                + "offers a 16-bit integer compare-exchange, so no producer can "
+                + "express it. Unlike Float32/Float64 there is no lowering to "
+                + "recover from; the generated header declares no float "
+                + "compare-exchange helper and none could help.");
+        }
+
         // MSL's atomic_compare_exchange_* family needs a writable pointer to
         // the expected value; the generated header supplies per-address-space
         // helpers that copy the expected value into a local first.
         ValidateAtomicOperation("cas", type);
-        if (addressSpace == MemoryAddressSpace.Shared
-            && type == ArithmeticBasicValueType.Float32)
-            throw UnsupportedAtomicOperation("cas", type,
-                "MSL provides compare-exchange on atomic<float> in the device "
-                + "address space only");
+
         // The helper NAME must carry the same qualifier that AtomicCast
         // stamps onto the pointer argument. Deriving it independently
         // (shared -> threadgroup, everything else -> device) would emit e.g.
@@ -206,7 +244,6 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
             ArithmeticBasicValueType.Int32 => "int",
             ArithmeticBasicValueType.UInt32 => "uint",
             ArithmeticBasicValueType.UInt1 => "bool",
-            ArithmeticBasicValueType.Float32 => "float",
             _ => throw new NotSupportedException(
                 $"Unsupported atomic element type {type} for compare-exchange.")
         };
@@ -358,7 +395,8 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
             ArithmeticBasicValueType.Float32 => "atomic<float>",
             _ => throw new NotSupportedException(
                 $"Unsupported atomic element type {type}: the Metal Shading Language "
-                + "defines atomic_int, atomic_uint, atomic_bool, and atomic<float> only."),
+                + "defines atomic_int, atomic_uint, atomic_bool, and "
+                + "atomic<float> only."),
         };
 
     #endregion
@@ -450,6 +488,10 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
         // MetalGPUFamily, which
         // Src/ILGPU/Runtime/Metal/MetalAcceleratorCapabilities.cs already
         // exposes.
+        // Preprocessor DIRECTIVES sit at column zero — MSL honors indented
+        // directives, but the house style keeps them flush-left — while the
+        // guarded STATEMENTS carry the conventional four-space offset so the
+        // construct nests visibly inside whichever block emits it.
         return "#if __METAL_VERSION__ >= 320\n"
             + $"    atomic_thread_fence({flags}, memory_order_seq_cst, {scope});\n"
             + "#else\n"

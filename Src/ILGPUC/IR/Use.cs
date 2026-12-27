@@ -129,8 +129,15 @@ readonly ref struct UseCollection(
     {
         use = default;
         var enumerator = GetEnumerator();
+
+        // Take the sole element, then REQUIRE that no second one follows. The
+        // previous spelling tested '!MoveNext()' before capturing Current, so it
+        // assigned on the EMPTY-collection path and reported success for a
+        // MULTIPLY-used value while refusing the single use it was asked for.
         if (!enumerator.MoveNext())
-            use = enumerator.Current;
+            return false;
+
+        use = enumerator.Current;
         return !enumerator.MoveNext();
     }
 

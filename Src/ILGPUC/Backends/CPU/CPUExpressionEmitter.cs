@@ -24,6 +24,15 @@ namespace ILGPUC.Backends.CPU;
 /// All values are vectorized (T[] arrays). Binary arithmetic calls
 /// CPUMathIntrinsics methods, comparisons call CPUMathIntrinsics comparison
 /// methods, and masked loads/stores use CPUVectorIntrinsics.
+/// <para>
+/// LANGUAGE CONFIGURATION CASTS ARE TOTAL HERE, NOT OPTIMISTIC. Several
+/// methods downcast <c>context.LanguageConfig</c> to
+/// <see cref="CPULanguageConfiguration"/>. That cast cannot fail: this emitter
+/// is reachable only through <c>CPUCodeGenerator</c>, whose sole construction
+/// site (<c>CPUBackend.GenerateCode</c>) passes a hardcoded
+/// <c>new CPULanguageConfiguration(vectorWidth)</c>. A guarded cast would add a
+/// branch no input can exercise, so the direct cast is retained deliberately.
+/// </para>
 /// </remarks>
 sealed class CPUExpressionEmitter(
     GenerationContext context,
@@ -758,6 +767,25 @@ sealed class CPUExpressionEmitter(
     /// buffer between two guard sites would emit a reference to a variable that
     /// is out of scope. Sharing is only safe once the declaration is hoisted to
     /// method scope, which the emitter has no prologue pass for.
+    /// <para>
+    /// VERIFIED EMPIRICALLY, NOT JUST ARGUED. Collapsing the buffers to one per
+    /// divisor value — the tempting optimisation, since it removes the
+    /// per-iteration allocation for repeated divisions — was implemented and
+    /// broke <c>DivAliasedGuards</c> with CS0103: that program divides by one
+    /// SSA divisor inside a divergent <c>if</c> and again outside it, so the
+    /// second site cannot see the first site's declaration. The per-site rule
+    /// is therefore load-bearing.
+    /// </para>
+    /// <para>
+    /// COST ACCEPTED DELIBERATELY. Because the declaration sits at the statement
+    /// level, a division inside a loop reallocates and refills its scratch on
+    /// every iteration. Moving the allocation to a method prologue would fix
+    /// that, but requires threading a deferred-write channel from the
+    /// expression emitter back to the method emitter's prologue position — the
+    /// emitter is constructed INSIDE the body walk, after the prologue has
+    /// already been emitted. Judged disproportionate for a rare hot path;
+    /// revisit if profiling implicates it.
+    /// </para>
     /// </remarks>
     private int _divGuardCounter;
 
@@ -1576,6 +1604,14 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitAtomicCAS(AtomicCAS cas)
     {
+        // Second ENFORCEMENT POINT, same one-line call as
+        // ExpressionEmitter.EmitAtomicCAS: this emitter bypasses that method, so
+        // the guard has to sit here too or a float CAS would be dispatched on
+        // the wrong width instead of rejected. Policy stays in
+        // AtomicBitCast.RejectFloatCasInBackendPhase — nothing is duplicated
+        // beyond the call itself.
+        AtomicBitCast.RejectFloatCasInBackendPhase(cas.Location, cas);
+
         // Derive the width only once the type is known primitive, so a
         // non-primitive value type raises the readable diagnostic below
         // instead of an InvalidCastException.

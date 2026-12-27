@@ -16,6 +16,7 @@ using ILGPUC.IR.MethodValues;
 using ILGPUC.IR.ModuleValues;
 using ILGPUC.IR.PureValues;
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
 namespace ILGPUC.Backends;
@@ -35,6 +36,7 @@ sealed class MethodEmitter(
     /// Tracks the current loop being emitted, for break detection.
     /// </summary>
     private LoopStatement? _currentLoop;
+    private readonly HashSet<BasicBlock> _activeHeaders = [];
 
     /// <summary>
     /// Emits method declarations (forward declarations).
@@ -295,12 +297,21 @@ sealed class MethodEmitter(
     /// <summary>
     /// Emits a control flow structure.
     /// </summary>
-    private void EmitControlFlow(ControlFlowStructure structure, CodePlacement placement)
+    /// <param name="structure">The structure to emit.</param>
+    /// <param name="placement">The code placement.</param>
+    /// <param name="skipBlock">An already emitted block to leave out.</param>
+    private void EmitControlFlow(
+        ControlFlowStructure structure,
+        CodePlacement placement,
+        BasicBlock? skipBlock = null)
     {
         foreach (var element in structure.Elements)
         {
             switch (element)
             {
+                case BasicBlock block when block == skipBlock:
+                    break;
+
                 case BasicBlock block:
                     EmitBasicBlock(block, placement);
                     break;
@@ -444,12 +455,13 @@ sealed class MethodEmitter(
     /// </summary>
     private void EmitIfStatement(IfStatement ifStmt, CodePlacement placement)
     {
+        var view = ifStmt.Block.AsConditionalView();
         var condition = expressionEmitter.EmitExpression(ifStmt.Condition);
         context.WriteLine($"if ({condition})");
         context.OpenScope();
         EmitControlFlow(ifStmt.TrueBranch, placement);
-        EmitBranchPhiTransitions(ifStmt.TrueBranch, ifStmt.Block);
-        EmitBreakIfExitsLoop(ifStmt.TrueBranch, ifStmt.Block);
+        EmitBranchPhiTransitions(ifStmt.TrueBranch, ifStmt.Block, view.TrueTarget);
+        EmitBreakIfExitsLoop(ifStmt.TrueBranch, ifStmt.Block, view.TrueTarget);
         context.CloseScope();
 
         // Always emit the else block if it has body, phi transitions,
@@ -457,18 +469,42 @@ sealed class MethodEmitter(
         // `continue`) can still need phi assignments at the merge block.
         bool hasElseBody = ifStmt.FalseBranch.Elements.Count > 0;
         bool hasElsePhis = HasBranchPhiTransitions(
-            ifStmt.FalseBranch, ifStmt.Block);
+            ifStmt.FalseBranch, ifStmt.Block, view.FalseTarget);
         bool hasElseBreak = BranchExitsLoop(
-            ifStmt.FalseBranch, ifStmt.Block);
+            ifStmt.FalseBranch, ifStmt.Block, view.FalseTarget);
         if (hasElseBody || hasElsePhis || hasElseBreak)
         {
             context.WriteLine("else");
             context.OpenScope();
             EmitControlFlow(ifStmt.FalseBranch, placement);
-            EmitBranchPhiTransitions(ifStmt.FalseBranch, ifStmt.Block);
-            EmitBreakIfExitsLoop(ifStmt.FalseBranch, ifStmt.Block);
+            EmitBranchPhiTransitions(
+                ifStmt.FalseBranch, ifStmt.Block, view.FalseTarget);
+            EmitBreakIfExitsLoop(ifStmt.FalseBranch, ifStmt.Block, view.FalseTarget);
             context.CloseScope();
         }
+    }
+
+    /// <summary>
+    /// Returns the control-flow edges on which a branch ends. An empty branch is the
+    /// edge from the condition block to its target. A branch that ends in a nested
+    /// statement has none, because that statement emits its own edges.
+    /// </summary>
+    private static List<(BasicBlock Source, BasicBlock Target)> GetBranchEdges(
+        ControlFlowStructure branch,
+        BasicBlock conditionBlock,
+        BasicBlock branchTarget)
+    {
+        var edges = new List<(BasicBlock, BasicBlock)>();
+        if (branch.Elements.Count == 0)
+        {
+            edges.Add((conditionBlock, branchTarget));
+        }
+        else if (branch.Elements[^1] is BasicBlock lastBlock)
+        {
+            foreach (var succ in lastBlock.Successors)
+                edges.Add((lastBlock, succ));
+        }
+        return edges;
     }
 
     /// <summary>
@@ -476,79 +512,49 @@ sealed class MethodEmitter(
     /// </summary>
     private bool BranchExitsLoop(
         ControlFlowStructure branch,
-        BasicBlock conditionBlock)
+        BasicBlock conditionBlock,
+        BasicBlock branchTarget)
     {
         if (_currentLoop == null) return false;
 
-        BasicBlock? lastBlock = null;
-        foreach (var element in branch.Elements)
+        foreach (var (_, target) in
+            GetBranchEdges(branch, conditionBlock, branchTarget))
         {
-            if (element is BasicBlock bb)
-                lastBlock = bb;
-        }
-        var sourceBlock = lastBlock ?? conditionBlock;
-
-        foreach (var succ in sourceBlock.Successors)
-        {
-            if (!_currentLoop.Loop.AllMembers.Contains(succ))
+            if (!_currentLoop.Loop.AllMembers.Contains(target))
                 return true;
         }
         return false;
     }
 
     /// <summary>
-    /// If a branch exits the current loop, emits exit phi transitions
-    /// and a <c>break;</c> statement.
+    /// Emits a <c>break;</c> statement if a branch exits the current loop. The
+    /// caller has already emitted the phi transitions of the exit edge.
     /// </summary>
     private void EmitBreakIfExitsLoop(
         ControlFlowStructure branch,
-        BasicBlock conditionBlock)
+        BasicBlock conditionBlock,
+        BasicBlock branchTarget)
     {
-        if (_currentLoop == null) return;
-
-        BasicBlock? lastBlock = null;
-        foreach (var element in branch.Elements)
-        {
-            if (element is BasicBlock bb)
-                lastBlock = bb;
-        }
-        var sourceBlock = lastBlock ?? conditionBlock;
-
-        foreach (var succ in sourceBlock.Successors)
-        {
-            if (!_currentLoop.Loop.AllMembers.Contains(succ))
-            {
-                // Emit phi transitions for the exit block
-                EmitStructuredPhiTransitions(sourceBlock, succ);
-                context.WriteLine("break;");
-                return;
-            }
-        }
+        if (BranchExitsLoop(branch, conditionBlock, branchTarget))
+            context.WriteLine("break;");
     }
 
     /// <summary>
     /// Returns true if the given branch has phi transitions to emit.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool HasBranchPhiTransitions(
         ControlFlowStructure branch,
-        BasicBlock conditionBlock)
+        BasicBlock conditionBlock,
+        BasicBlock branchTarget)
     {
-        BasicBlock? lastBlock = null;
-        foreach (var element in branch.Elements)
+        foreach (var (source, target) in
+            GetBranchEdges(branch, conditionBlock, branchTarget))
         {
-            if (element is BasicBlock bb)
-                lastBlock = bb;
-        }
-        var sourceBlock = lastBlock ?? conditionBlock;
-
-        foreach (var succ in sourceBlock.Successors)
-        {
-            foreach (var phi in succ.PhiValues)
+            foreach (var phi in target.PhiValues)
             {
                 for (int i = 0; i < phi.NumArguments; i++)
                 {
-                    if (phi.Sources[i] == sourceBlock)
+                    if (phi.Sources[i] == source)
                         return true;
                 }
             }
@@ -557,46 +563,30 @@ sealed class MethodEmitter(
     }
 
     /// <summary>
-    /// Emits phi assignments for a branch's last block → its successor.
-    /// If the branch is empty, uses the condition block as the source.
+    /// Emits phi assignments for the edges on which a branch ends.
     /// </summary>
     private void EmitBranchPhiTransitions(
         ControlFlowStructure branch,
-        BasicBlock conditionBlock)
+        BasicBlock conditionBlock,
+        BasicBlock branchTarget)
     {
-        // Find the last basic block in the branch
-        BasicBlock? lastBlock = null;
-        foreach (var element in branch.Elements)
+        foreach (var (source, target) in
+            GetBranchEdges(branch, conditionBlock, branchTarget))
         {
-            if (element is BasicBlock bb)
-                lastBlock = bb;
-        }
-
-        // If branch is empty, the condition block transitions directly
-        var sourceBlock = lastBlock ?? conditionBlock;
-
-        foreach (var succ in sourceBlock.Successors)
-        {
-            // Skip transitions to the current loop header — those are
-            // handled by the loop emitter's back-edge phi code (for-loop
-            // increment + EmitLoopBackEdgePhis). Emitting them here too
-            // would cause double-increments and duplicate phi assignments.
-            if (_currentLoop != null &&
-                _currentLoop.Loop.Headers.Length > 0 &&
-                succ == _currentLoop.Loop.Headers[0])
-                continue;
-
-            EmitStructuredPhiTransitions(sourceBlock, succ);
+            // The loop emitters update header phis on their back edges
+            if (!_activeHeaders.Contains(target))
+                EmitStructuredPhiTransitions(source, target);
         }
     }
 
     /// <summary>
-    /// Emits a loop statement with proper classification (for, while, do-while).
+    /// Emits a loop statement with proper classification (for or general loop).
     /// </summary>
     private void EmitLoopStatement(LoopStatement loopStmt, CodePlacement placement)
     {
         var previousLoop = _currentLoop;
         _currentLoop = loopStmt;
+        _activeHeaders.Add(loopStmt.Loop.Headers[0]);
 
         switch (loopStmt)
         {
@@ -604,23 +594,12 @@ sealed class MethodEmitter(
                 EmitForLoop(forLoop, placement);
                 break;
 
-            case WhileLoop whileLoop:
-                EmitWhileLoop(whileLoop, placement);
-                break;
-
-            case DoWhileLoop doWhileLoop:
-                EmitDoWhileLoop(doWhileLoop, placement);
-                break;
-
             default:
-                // Fallback: emit as infinite loop
-                context.WriteLine("while (true)");
-                context.OpenScope();
-                EmitControlFlow(loopStmt.Body, placement);
-                context.CloseScope();
+                EmitGeneralLoop(loopStmt, placement);
                 break;
         }
 
+        _activeHeaders.Remove(loopStmt.Loop.Headers[0]);
         _currentLoop = previousLoop;
     }
 
@@ -629,20 +608,24 @@ sealed class MethodEmitter(
     /// </summary>
     private void EmitForLoop(ForLoop forLoop, CodePlacement placement)
     {
-        // Self-loops (header == back-edge) have do-while semantics:
-        // the body always executes before the condition is checked.
-        // Emit as do { body; step } while (condition) to avoid off-by-one.
-        if (forLoop.IsSelfLoop)
+        // A for statement can only repeat the header as its inlined condition. A
+        // header that also defines values must run as a block before each test:
+        // code after the loop may read those values, and an atomic or a load must
+        // not be evaluated twice. The same holds for phi transitions on the exit
+        // edge. A self-loop's header is the whole loop body.
+        var header = forLoop.Loop.Headers[0];
+        if (forLoop.IsSelfLoop
+            || DefinesValues(header, placement)
+            || HasExitPhis(header, forLoop.Loop))
         {
-            EmitSelfLoopAsDoWhile(forLoop, placement);
+            EmitGeneralLoop(forLoop, placement);
             return;
         }
 
         var inductionVar = forLoop.InductionVariable;
-        // Use EmitFullyInlined to recursively expand all operands.
-        // The condition value may reference variables declared inside the
-        // loop body, so we must inline them to avoid forward references.
         var condition = expressionEmitter.EmitFullyInlined(forLoop.Condition);
+        if (!ContinuesOnTrue(header, forLoop.Loop))
+            condition = $"!({condition})";
 
         // Build the initializer: var = initialValue
         var varName = context.GetValueName(inductionVar.Phi);
@@ -654,152 +637,178 @@ sealed class MethodEmitter(
         var increment = $"{varName} {incrementOp} {step}";
 
         // Emit initial values for non-induction header phis before the loop
-        var header = forLoop.Loop.Headers[0];
         EmitLoopPhiInitializers(header, forLoop.Loop, inductionVar.Phi);
 
         context.WriteLine($"for ({varName} = {initial}; {condition}; {increment})");
         context.OpenScope();
         EmitControlFlow(forLoop.Body, placement);
 
-        // Emit phi updates for non-induction header phis. The back-edge
-        // block is excluded from the body by the reconstructor, so its
-        // phi assignments are lost. Emit them at the end of the loop body.
-        foreach (var value in header.PhiValues)
-        {
-            // Skip the induction variable — handled by the for increment
-            if (value == inductionVar.Phi) continue;
+        // The for increment runs last, so these updates still read the current
+        // value of the induction variable.
+        EmitLoopBackEdgePhis(header, forLoop.Loop, inductionVar.Phi);
 
-            // Find the incoming value from a back-edge source
-            for (int i = 0; i < value.NumArguments; i++)
+        context.CloseScope();
+    }
+
+    /// <summary>
+    /// Emits any single-header loop. The header runs once per iteration, followed
+    /// by the exit test, the rest of the body, and the phi updates.
+    /// </summary>
+    /// <remarks>
+    /// Leaving the loop before the phi updates is essential: code after the loop
+    /// reads the phis as the header saw them. The same form covers loops that test
+    /// at the top and self-loops, whose header is the entire body.
+    /// </remarks>
+    private void EmitGeneralLoop(LoopStatement loopStmt, CodePlacement placement)
+    {
+        var loop = loopStmt.Loop;
+        var header = loop.Headers[0];
+        EmitLoopPhiInitializers(header, loop);
+
+        context.WriteLine("while (true)");
+        context.OpenScope();
+        EmitBasicBlock(header, placement);
+
+        if (header.TerminationKind == BlockTerminationKind.Conditional)
+        {
+            var view = header.AsConditionalView();
+            bool trueExits = !loop.AllMembers.Contains(view.TrueTarget);
+            bool falseExits = !loop.AllMembers.Contains(view.FalseTarget);
+            if (trueExits || falseExits)
             {
-                bool isBackEdge = false;
-                foreach (var be in forLoop.Loop.BackEdges)
-                {
-                    if (be == value.Sources[i]) { isBackEdge = true; break; }
-                }
-                if (!isBackEdge) continue;
-                var phiVar = context.GetValueName(value);
-                var incoming = expressionEmitter.EmitExpression(
-                    value.Arguments[i]);
-                context.WriteLine($"{phiVar} = {incoming};");
+                var condition = expressionEmitter.EmitExpression(view.Condition);
+                context.WriteLine(
+                    trueExits ? $"if ({condition})" : $"if (!({condition}))");
+                context.OpenScope();
+                var exit = trueExits ? view.TrueTarget : view.FalseTarget;
+                if (!_activeHeaders.Contains(exit))
+                    EmitStructuredPhiTransitions(header, exit);
+                context.WriteLine("break;");
+                context.CloseScope();
             }
         }
 
+        EmitControlFlow(loopStmt.Body, placement, header);
+        EmitLoopBackEdgePhis(header, loop);
         context.CloseScope();
     }
 
     /// <summary>
-    /// Emits a self-loop ForLoop as do-while. In a self-loop, the header
-    /// block IS the back-edge, so body instructions execute before the
-    /// conditional branch. Using a standard for-loop would check the
-    /// condition before the body, causing an off-by-one iteration count.
+    /// Returns true if the block emits anything besides its phis.
     /// </summary>
-    private void EmitSelfLoopAsDoWhile(ForLoop forLoop, CodePlacement placement)
+    private bool DefinesValues(BasicBlock block, CodePlacement placement)
     {
-        var header = forLoop.Loop.Headers[0];
-
-        // Emit initial values for ALL header phis before the loop
-        EmitLoopPhiInitializers(header, forLoop.Loop);
-
-        // The condition is computed by the header block (part of the body).
-        // We must capture it BEFORE the back-edge phi updates overwrite
-        // the phi variables with new values.
-        var condVar = "_loopCond";
-        context.WriteLine($"bool {condVar};");
-
-        context.WriteLine("do");
-        context.OpenScope();
-        EmitControlFlow(forLoop.Body, placement);
-
-        // Capture condition before phi updates (phis still hold current values)
-        var condition = expressionEmitter.EmitExpression(forLoop.Condition);
-        context.WriteLine($"{condVar} = {condition};");
-
-        EmitLoopBackEdgePhis(header, forLoop.Loop);
-        context.CloseScope();
-        context.WriteLine($"while ({condVar});");
-    }
-
-    /// <summary>
-    /// Emits a while loop.
-    /// </summary>
-    private void EmitWhileLoop(WhileLoop whileLoop, CodePlacement placement)
-    {
-        var header = whileLoop.Loop.Headers[0];
-        EmitLoopPhiInitializers(header, whileLoop.Loop);
-
-        // Use EmitFullyInlined to avoid forward references to body-scoped vars.
-        var condition = expressionEmitter.EmitFullyInlined(whileLoop.Condition);
-        context.WriteLine($"while ({condition})");
-        context.OpenScope();
-        EmitControlFlow(whileLoop.Body, placement);
-        EmitLoopBackEdgePhis(header, whileLoop.Loop);
-        context.CloseScope();
-    }
-
-    /// <summary>
-    /// Emits a do-while loop.
-    /// </summary>
-    private void EmitDoWhileLoop(DoWhileLoop doWhileLoop, CodePlacement placement)
-    {
-        var header = doWhileLoop.Loop.Headers[0];
-        EmitLoopPhiInitializers(header, doWhileLoop.Loop);
-
-        // Self-loop: condition references SSA values defined in the body that
-        // the back-edge phi update would overwrite. Capture the condition into
-        // a temporary BEFORE updating the phis (mirrors EmitSelfLoopAsDoWhile).
-        if (doWhileLoop.IsSelfLoop)
+        foreach (var value in placement.GetPlacedBlock(block))
         {
-            var condVar = "_loopCond";
-            context.WriteLine($"bool {condVar};");
-            context.WriteLine("do");
-            context.OpenScope();
-            EmitControlFlow(doWhileLoop.Body, placement);
-            var capturedCond = expressionEmitter.EmitExpression(
-                doWhileLoop.Condition);
-            context.WriteLine($"{condVar} = {capturedCond};");
-            EmitLoopBackEdgePhis(header, doWhileLoop.Loop);
-            context.CloseScope();
-            context.WriteLine($"while ({condVar});");
-            return;
+            if (value is PhiValue)
+                continue;
+            if (value is BasicBlockValue || context.NeedsVariable(value))
+                return true;
         }
-
-        context.WriteLine("do");
-        context.OpenScope();
-        EmitControlFlow(doWhileLoop.Body, placement);
-        EmitLoopBackEdgePhis(header, doWhileLoop.Loop);
-        context.CloseScope();
-
-        // Use EmitDefinition to inline the condition expression directly.
-        var condition = expressionEmitter.EmitDefinition(doWhileLoop.Condition);
-        context.WriteLine($"while ({condition});");
+        return false;
     }
 
     /// <summary>
-    /// Emits phi assignments for back-edge transitions into the loop header.
-    /// Used at the end of while/do-while loop bodies.
+    /// Returns true if leaving the loop at its header updates a phi.
     /// </summary>
-    private void EmitLoopBackEdgePhis(
+    private static bool HasExitPhis(
         BasicBlock header,
         Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop)
     {
+        foreach (var succ in header.Successors)
+        {
+            if (loop.AllMembers.Contains(succ))
+                continue;
+            foreach (var phi in succ.PhiValues)
+            {
+                for (int i = 0; i < phi.NumArguments; i++)
+                {
+                    if (phi.Sources[i] == header)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true if the loop continues when the header condition holds.
+    /// </summary>
+    private static bool ContinuesOnTrue(
+        BasicBlock header,
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop) =>
+        header.TerminationKind != BlockTerminationKind.Conditional ||
+        loop.AllMembers.Contains(header.AsConditionalView().TrueTarget);
+
+    /// <summary>
+    /// Emits phi assignments for back-edge transitions into the loop header.
+    /// The back-edge transition is not part of the emitted loop body.
+    /// </summary>
+    private void EmitLoopBackEdgePhis(
+        BasicBlock header,
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
+        PhiValue? skipPhi = null)
+    {
+        var updates = new List<(PhiValue Phi, Value Incoming)>();
         foreach (var value in header.PhiValues)
         {
+            if (value == skipPhi) continue;
+
             for (int i = 0; i < value.NumArguments; i++)
             {
-                bool isBackEdge = false;
-                foreach (var be in loop.BackEdges)
+                foreach (var backEdge in loop.BackEdges)
                 {
-                    if (be == value.Sources[i])
-                    { isBackEdge = true; break; }
+                    if (backEdge != value.Sources[i]) continue;
+                    updates.Add((value, value.Arguments[i]));
+                    break;
                 }
-                if (!isBackEdge) continue;
+            }
+        }
+        EmitPhiUpdates(updates);
+    }
 
-                var phiVar = context.GetValueName(value);
-                var incoming = expressionEmitter.EmitExpression(
-                    value.Arguments[i]);
+    /// <summary>
+    /// Emits the phi updates of one control-flow edge as if they happened at once.
+    /// </summary>
+    private void EmitPhiUpdates(List<(PhiValue Phi, Value Incoming)> updates)
+    {
+        var overwritten = ParallelPhiCopy.FindOverwrittenReads(
+            updates, context.NeedsVariable);
+        if (overwritten.Count > 0)
+            context.OpenScope();
+
+        var names = new Dictionary<PhiValue, string>(overwritten.Count);
+        foreach (var phi in overwritten)
+        {
+            var name = context.GetValueName(phi);
+            names.Add(phi, name);
+            context.WriteLine(
+                $"{typeEmitter.GetTypeName(phi.Type)} {name}_prev = {name};");
+        }
+        foreach (var (phi, name) in names)
+            context.SetValueName(phi, $"{name}_prev");
+
+        // The redirection and its restoration bracket expressions that can throw.
+        // Restoring in a finally keeps a failed emission from leaking *_prev names
+        // into the module-scoped value table, where later methods would inherit
+        // them; the scope opened above is released on the same path.
+        try
+        {
+            foreach (var (phi, value) in updates)
+            {
+                var phiVar = names.TryGetValue(phi, out var name)
+                    ? name
+                    : context.GetValueName(phi);
+                var incoming = expressionEmitter.EmitExpression(value);
                 context.WriteLine($"{phiVar} = {incoming};");
             }
+        }
+        finally
+        {
+            foreach (var (phi, name) in names)
+                context.SetValueName(phi, name);
+            if (overwritten.Count > 0)
+                context.CloseScope();
         }
     }
 
@@ -808,6 +817,7 @@ sealed class MethodEmitter(
     /// </summary>
     private void EmitSwitchStatement(SwitchStatement switchStmt, CodePlacement placement)
     {
+        var switchView = switchStmt.Block.AsSwitchView();
         var condition = expressionEmitter.EmitExpression(switchStmt.Condition);
         context.WriteLine($"switch ({condition})");
         context.OpenScope();
@@ -819,19 +829,23 @@ sealed class MethodEmitter(
             context.PushIndent();
             EmitControlFlow(body, placement);
             // Emit phi transitions for case → merge block
-            EmitBranchPhiTransitions(body, switchStmt.Block);
+            EmitBranchPhiTransitions(
+                body, switchStmt.Block, switchView.GetCaseTarget(caseValue));
             context.WriteLine("break;");
             context.PopIndent();
         }
 
-        // Emit default case
-        if (switchStmt.DefaultCase.Elements.Count > 0)
+        // Emit default case, which can be empty and still update a merge phi
+        if (switchStmt.DefaultCase.Elements.Count > 0
+            || HasBranchPhiTransitions(
+                switchStmt.DefaultCase, switchStmt.Block, switchView.DefaultTarget))
         {
             context.WriteLine("default:");
             context.PushIndent();
             EmitControlFlow(switchStmt.DefaultCase, placement);
             // Emit phi transitions for default case → merge block
-            EmitBranchPhiTransitions(switchStmt.DefaultCase, switchStmt.Block);
+            EmitBranchPhiTransitions(
+                switchStmt.DefaultCase, switchStmt.Block, switchView.DefaultTarget);
             context.WriteLine("break;");
             context.PopIndent();
         }
@@ -998,6 +1012,7 @@ sealed class MethodEmitter(
         if (region.IsExit(target))
             return;
 
+        var updates = new List<(PhiValue Phi, Value Incoming)>();
         foreach (var value in target.Values)
         {
             if (value is not PhiValue phi) continue;
@@ -1006,11 +1021,10 @@ sealed class MethodEmitter(
             {
                 if (phi.Sources[i] != source) continue;
 
-                var phiVar = context.GetValueName(phi);
-                var incoming = expressionEmitter.EmitExpression(phi.Arguments[i]);
-                context.WriteLine($"{phiVar} = {incoming};");
+                updates.Add((phi, phi.Arguments[i]));
             }
         }
+        EmitPhiUpdates(updates);
     }
 
     /// <summary>
@@ -1018,25 +1032,18 @@ sealed class MethodEmitter(
     /// in structured control flow. Unlike the region-specific variant, this
     /// has no region membership check.
     /// </summary>
-    private void EmitStructuredPhiTransitions(
-        BasicBlock source,
-        BasicBlock target,
-        PhiValue? skipPhi = null)
+    private void EmitStructuredPhiTransitions(BasicBlock source, BasicBlock target)
     {
+        var updates = new List<(PhiValue Phi, Value Incoming)>();
         foreach (var value in target.PhiValues)
         {
-            if (value == skipPhi) continue;
-
             for (int i = 0; i < value.NumArguments; i++)
             {
-                if (value.Sources[i] != source) continue;
-
-                var phiVar = context.GetValueName(value);
-                var incoming = expressionEmitter.EmitExpression(
-                    value.Arguments[i]);
-                context.WriteLine($"{phiVar} = {incoming};");
+                if (value.Sources[i] == source)
+                    updates.Add((value, value.Arguments[i]));
             }
         }
+        EmitPhiUpdates(updates);
     }
 
     /// <summary>

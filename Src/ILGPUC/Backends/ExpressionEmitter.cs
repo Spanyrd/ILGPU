@@ -74,12 +74,29 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
     /// <summary>
     /// Returns the text of <paramref name="child"/>, wrapped in parentheses if needed.
     /// </summary>
+    /// <remarks>
+    /// TRAP: <paramref name="parentPrecedence"/> is IGNORED for any child at or
+    /// above <see cref="Prec.Postfix"/>. Such children are treated as atoms —
+    /// calls and member accesses are tagged <see cref="Prec.Postfix"/> or
+    /// <see cref="Prec.Atom"/> — so they come back verbatim whatever the caller
+    /// asks for. Naming Postfix as the parent level therefore buys NOTHING over a
+    /// lower level: bracketing is decided SOLELY BY THE CHILD'S OWN TAG.
+    /// <para>
+    /// Corollary, easy to get backwards: CASTS ARE NOT ATOMS HERE. They are
+    /// tagged <see cref="Prec.Unary"/> (15), which sits BELOW Postfix (16), so a
+    /// cast child falls through to the parenthesizing arm and DOES get brackets.
+    /// Asking for Postfix protection is thus meaningful for casts and pointless
+    /// for calls alike — the level never decides it. Strengthening this arm
+    /// would wrap every Postfix-tagged child in the codebase, which is worse
+    /// than the fiction.
+    /// </para>
+    /// </remarks>
     private static string Parenthesize(
         Emitted child,
         int parentPrecedence,
         bool isRightChild = false)
     {
-        if (child.Precedence >= 16)
+        if (child.Precedence >= Prec.Postfix)
             return child.Text;
 
         if (child.Precedence < parentPrecedence)
@@ -134,6 +151,11 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         {
             Store store => EmitStore(store),
             Barrier => $"{IntrinsicEmitter.EmitBarrier()};",
+            // The fence EMITTER owns its terminator: unlike every other arm
+            // here, which appends ';' itself, this one delegates wholesale, so
+            // a backend override that forgets the semicolon fuses the fence
+            // with whatever follows. FenceTerminationContractTests pins the
+            // contract for every backend.
             MemoryBarrier barrier =>
                 IntrinsicEmitter.EmitMemoryFenceStatement(barrier.Kind),
             MethodCall call when call.Type is VoidType =>
@@ -510,7 +532,7 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         if (float.IsNaN(value)) return "NAN";
         if (float.IsPositiveInfinity(value)) return "INFINITY";
         if (float.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", CultureInfo.InvariantCulture);
+        return WithDecimalPoint(value.ToString("R", CultureInfo.InvariantCulture));
     }
 
     /// <summary>
@@ -521,8 +543,18 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         if (double.IsNaN(value)) return "NAN";
         if (double.IsPositiveInfinity(value)) return "INFINITY";
         if (double.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", CultureInfo.InvariantCulture);
+        return WithDecimalPoint(value.ToString("R", CultureInfo.InvariantCulture));
     }
+
+    /// <summary>
+    /// Adds a decimal point to round-trip text that would read as an integer.
+    /// </summary>
+    /// <remarks>
+    /// Without it, <c>1</c> is an integer literal in every target language and
+    /// <c>1f</c> is not valid C, Metal or OpenCL.
+    /// </remarks>
+    private static string WithDecimalPoint(string text) =>
+        text.AsSpan().ContainsAny('.', 'E') ? text : text + ".0";
 
     #endregion
 
@@ -1273,7 +1305,7 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
                 "Its translation failed, was never attempted, or " +
                 "produced no blocks — either way no definition " +
                 "exists to embed at this call site." +
-                (cause is null ? "." : $" Underlying cause: {cause}."));
+                (cause is null ? "" : $" Underlying cause: {cause}"));
         }
 
         var funcName = context.GetValueName(call.Target);
@@ -1322,7 +1354,15 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
     /// </summary>
     private Emitted EmitAtomicOperation(GenericAtomic atomic)
     {
-        var ptr = Emit(atomic.Target).Text;
+        // Bare interpolation, INTENTIONALLY: Parenthesize treats every child at
+        // or above Prec.Postfix as already maximal and returns its text
+        // untouched, so wrapping this at Postfix would be a no-op. Casts are
+        // tagged Prec.Unary, BELOW Postfix, so they fall through to the
+        // parenthesizing arm and DO get brackets — the protection is real, but
+        // it comes from the child's own tag, not from the parent level named
+        // here. A looser child (a conditional, say) is likewise bracketed,
+        // because Prec.Ternary sits below Prec.Unary too.
+        var ptr = Parenthesize(Emit(atomic.Target), Prec.Postfix);
         var value = Emit(atomic.Value).Text;
         var type = atomic.ArithmeticBasicValueType;
         var addressSpace = atomic.TargetAddressSpace;
@@ -1353,9 +1393,33 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
     /// </summary>
     private Emitted EmitAtomicCAS(AtomicCAS cas)
     {
-        var ptr = Emit(cas.Target).Text;
-        var compare = Emit(cas.Compare).Text;
-        var value = Emit(cas.Value).Text;
+        // ENFORCEMENT POINT, ONE PER EMITTER ENTRY — DECISION IN ONE PLACE.
+        // What counts as unhonourable, and the wording of the diagnostic, live
+        // ENTIRELY in AtomicBitCast.RejectFloatCasInBackendPhase; this call site
+        // contributes no policy of its own. CPUExpressionEmitter.EmitAtomicCAS
+        // carries the same one-line call because it bypasses this method, so the
+        // rule is enforced wherever an emitter can enter, never reimplemented.
+        AtomicBitCast.RejectFloatCasInBackendPhase(cas.Location, cas);
+
+        // Same treatment as EmitAtomicOperation above, INCLUDING ITS WEAKNESS:
+        // the Postfix level named here never parenthesizes anything, because
+        // Parenthesize returns children at or above Postfix verbatim. Bracketing
+        // happens only because a loose child carries a LOWER tag than Postfix —
+        // a select-valued target is Prec.Ternary (3) and a cast is Prec.Unary
+        // (15), both below Postfix (16), so both fall through to the wrapping
+        // arm. Had the child been tagged Postfix itself, the ternary WOULD
+        // interpolate bare as "(c ? a : b)*ptr" and reparse as a dereference of
+        // the selected POINTER — a silently different CAS. Predicates that
+        // provoke this are built by LowerArrays and LowerWarpCollectives.
+        // The COMPARAND and the NEW VALUE hold the same free-standing position
+        // the target does: each is spliced into an argument list where a
+        // comma-binding operator would split it across arguments. A ternary
+        // comparand `(c ? a : b)` interpolates as `..., c ? a : b, ...` and
+        // reparses wrongly. Routing all three through the same precedence
+        // treatment keeps the argument boundaries unambiguous.
+        var ptr = Parenthesize(Emit(cas.Target), Prec.Postfix);
+        var compare = Parenthesize(Emit(cas.Compare), Prec.Postfix);
+        var value = Parenthesize(Emit(cas.Value), Prec.Postfix);
 
         var text = IntrinsicEmitter.EmitAtomicCAS(
             ptr, compare, value, cas.ArithmeticBasicValueType,

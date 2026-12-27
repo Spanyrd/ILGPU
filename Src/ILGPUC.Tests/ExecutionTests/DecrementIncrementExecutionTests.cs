@@ -21,7 +21,9 @@ namespace ILGPUC.Tests.ExecutionTests;
 /// Covers the <c>System.Threading.Interlocked.Decrement</c>,
 /// <c>Interlocked.Increment</c> and <c>Interlocked.Add</c> spellings, which
 /// are remapped onto the corresponding <c>PlatformSupport.Interlocked</c>
-/// shims and must return the NEW (updated) value per the CLR contract.
+/// shims and must return the NEW (updated) value per the CLR contract, plus
+/// <c>Interlocked.Exchange</c>, which returns the OLD value and remaps onto
+/// <c>Atomic.Exchange</c> instead.
 /// </summary>
 public abstract class DecrementIncrementExecutionTests : ExecutionTestBase
 {
@@ -97,6 +99,28 @@ public abstract class DecrementIncrementExecutionTests : ExecutionTestBase
             "TestPrograms/InterlockedCas/InterlockedAddUlong.cs",
             ["Kernels.InterlockedAddUlongKernel"],
             ["14800", "17588", "39168", "10392"]);
+    }
+
+    /// <summary>
+    /// Covers <c>System.Threading.Interlocked.Exchange</c>, the one Interlocked
+    /// spelling REMAPPED TO <c>Atomic.Exchange</c> rather than to a
+    /// <c>PlatformSupport.Interlocked</c> shim (see
+    /// <c>Static/Intrinsics/Atomic.xml</c>), so it exercises a different
+    /// frontend path from every other test in this class.
+    /// </summary>
+    /// <remarks>
+    /// Contract-wise Exchange joins Add/Increment/Decrement in returning a value,
+    /// but the value it returns is the OLD one, not the new one — the same
+    /// discipline as And/Or. Reporting the freshly stored value instead would
+    /// print 196 rather than 596 on the first line.
+    /// </remarks>
+    [SkippableFact]
+    public async Task InterlockedExchangeInt_ProducesCorrectOutput()
+    {
+        await VerifyProgramOutputAsync(
+            "TestPrograms/InterlockedCas/InterlockedExchangeInt.cs",
+            ["Kernels.InterlockedExchangeIntKernel"],
+            ["596", "0"]);
     }
 }
 

@@ -57,21 +57,28 @@ public sealed class MemoryFenceEmissionTests
         haystack.Split([needle], StringSplitOptions.None).Length - 1;
 
     [Fact]
-    public void CudaUsesBlockScopedFenceForGroupLevel()
+    public void CudaSelectsADistinctFencePerScope()
     {
         var source = Generate(BackendType.Cuda);
 
-        Assert.Contains("__threadfence_block();", source);
-        Assert.Equal(2, CountOccurrences(source, "__threadfence();"));
+        Assert.Equal(1, CountOccurrences(source, "__threadfence_block();"));
+        Assert.Equal(1, CountOccurrences(source, "__threadfence();"));
+        Assert.Equal(1, CountOccurrences(source, "__threadfence_system();"));
     }
 
     [Fact]
-    public void RocmUsesBlockScopedFenceForGroupLevel()
+    public void RocmSelectsADistinctFencePerScope()
     {
         var source = Generate(BackendType.ROCm);
 
-        Assert.Contains("__threadfence_block();", source);
-        Assert.Equal(2, CountOccurrences(source, "__threadfence();"));
+        // HIP mirrors CUDA's fence set, so SystemLevel now reaches the system
+        // spelling instead of degrading onto the device one. The device count
+        // therefore drops by one: "__threadfence_system();" does NOT contain
+        // "__threadfence();" as a contiguous substring (the two diverge at the
+        // '_' that begins "_system"), so CountOccurrences cannot double-count.
+        Assert.Equal(1, CountOccurrences(source, "__threadfence_block();"));
+        Assert.Equal(1, CountOccurrences(source, "__threadfence();"));
+        Assert.Equal(1, CountOccurrences(source, "__threadfence_system();"));
     }
 
     [Fact]

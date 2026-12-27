@@ -48,12 +48,21 @@ namespace ILGPUC.IR.Transformations;
 ///     ...downstream users of the CustomAtomic site receive result...
 /// </code>
 /// </summary>
+/// <remarks>
+/// Only sites whose result is discarded are supported. A site whose result has
+/// uses is rejected with <see cref="NotSupportedException"/> for every element
+/// type, before any site of the method is rewritten.
+/// </remarks>
 /// <param name="args">The transformation args.</param>
 sealed class LowerCustomAtomic(TransformationArgs args) : Transformation(args)
 {
     /// <summary>
-    /// Labels the diagnostics this transformation raises.
+    /// Labels the float-to-internally-supported-type bit-cast in diagnostics.
     /// </summary>
+    /// <remarks>
+    /// Names the pass rather than a single intrinsic: what is lowered here is a
+    /// custom atomic decomposed into a compare-exchange loop.
+    /// </remarks>
     private const string OperationLabel = "LowerCustomAtomic";
 
     /// <inheritdoc/>
@@ -68,8 +77,20 @@ sealed class LowerCustomAtomic(TransformationArgs args) : Transformation(args)
 
         if (sites.Count == 0) return;
 
+        // Reject before rewriting anything, so no method is left half split.
+        // INTENTIONALLY FIXED CHECK ORDER, INDEPENDENT OF SITE VISIT ORDER:
+        //   1. Result-is-used (cheapest, clearest API misuse).
+        //   2. Duplicate site in the same basic block (structural conflict).
+        //   3. Block feeding a merged value (CFG-shape limitation).
+        // Checking in this priority sequence ensures a doubly-defective site
+        // always reports the most fundamental violation first, making the
+        // diagnostic stable and predictable regardless of traversal order.
         foreach (var site in sites)
             EnsureResultIsUnused(site);
+
+        var splitBlocks = new HashSet<BasicBlock>();
+        foreach (var site in sites)
+            EnsureSplitIsSupported(site, splitBlocks);
 
         foreach (var site in sites)
             LowerOne(transform, site);
@@ -86,6 +107,49 @@ sealed class LowerCustomAtomic(TransformationArgs args) : Transformation(args)
         throw new NotSupportedException(
             $"{OperationLabel}: the result of Atomic.MakeAtomic is used, which is " +
             "not supported yet. Call it as a statement and discard the result.");
+    }
+
+    /// <summary>
+    /// Rejects the sites whose block cannot be split.
+    /// </summary>
+    /// <remarks>
+    /// Splitting moves the block's outgoing edges to a new exit block. This pass
+    /// neither retargets successor phis to that block nor resumes a second site
+    /// there: the former leaves invalid IR and the latter silently drops an
+    /// exchange. Called only AFTER every site has passed
+    /// <see cref="EnsureResultIsUnused"/>, so the duplicate-block and
+    /// merged-value diagnostics fire in a fixed order irrespective of the order
+    /// in which individual sites happen to be visited.
+    /// </remarks>
+    /// <param name="site">The site to check.</param>
+    /// <param name="splitBlocks">The blocks already claimed by other sites.</param>
+    private static void EnsureSplitIsSupported(
+        CustomAtomic site,
+        HashSet<BasicBlock> splitBlocks)
+    {
+        var block = site.BasicBlock;
+        if (!splitBlocks.Add(block))
+        {
+            throw new NotSupportedException(
+                $"{OperationLabel}: more than one Atomic.MakeAtomic call in the same " +
+                "basic block is not supported. Use a single call per block.");
+        }
+
+        foreach (var successor in block.Successors)
+        {
+            foreach (var phi in successor.PhiValues)
+            {
+                foreach (var source in phi.Sources)
+                {
+                    if (source != block) continue;
+
+                    throw new NotSupportedException(
+                        $"{OperationLabel}: Atomic.MakeAtomic is not supported in a " +
+                        "block that feeds a merged value, such as a loop body or a " +
+                        "branch that assigns a variable read afterwards.");
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -116,8 +180,8 @@ sealed class LowerCustomAtomic(TransformationArgs args) : Transformation(args)
         preHeader.UpdateLastByTerminatingAfter(site);
         transform.AppendTo(exitBuilder, toAppend: site.Next);
 
-        var (castPtr, castValue, isBitcast) =
-            BitCastForAtomic(preHeader, location, site.Target, site.Value);
+        var (castPtr, castValue, isBitcast) = BitCastForAtomic(
+            preHeader, location, OperationLabel, site.Target, site.Value);
 
         var intElemType = ((PointerType)castPtr.Type).ElementType;
 
@@ -149,8 +213,16 @@ sealed class LowerCustomAtomic(TransformationArgs args) : Transformation(args)
             ? loopBuilder.CreateFloatAsIntCast(location, newValueTyped).AsNotNull()
             : newValueTyped;
 
+        // FORCE NONE WHEN BITCAST, MATCHING AtomicBitCast. Forwarding site.Flags
+        // stamps Unsigned onto the integer CAS purely because ANOTHER parameter
+        // of the enclosing method is a uint — InvocationContext scans every
+        // parameter, not the one being exchanged. The underlying exchange
+        // compares raw bits, where signedness is meaningless, so an unwanted
+        // Unsigned flag projects the float onto an unsigned integer type and
+        // widens the wrong width. Integer exchanges keep their flags untouched.
         var casResult = loopBuilder.CreateAtomicCAS(
-            location, castPtr, newValueInt, current, site.Flags)
+            location, castPtr, newValueInt, current,
+            isBitcast ? AtomicFlags.None : site.Flags)
             .AsNotNull();
 
         loopBuilder.CreateStore(location, currentVar, casResult);
@@ -201,22 +273,53 @@ sealed class LowerCustomAtomic(TransformationArgs args) : Transformation(args)
     /// is integer-only; reinterpret the pointer and the operand as the
     /// corresponding integer width.
     /// </summary>
+    /// <remarks>
+    /// Width derivation delegates to <see cref="AtomicBitCast"/>, the single
+    /// authority shared with the frontend CAS handlers, so the two cannot drift
+    /// apart. Like the frontend path, a bit-cast exchange carries no
+    /// <see cref="AtomicValue.Flags"/>. Unlike it, this pass performs the operand
+    /// casts inside the loop body, so it reuses the counterpart lookup rather than
+    /// <c>TryLowerFloatCas</c>, which seals a whole CAS node.
+    /// <para>
+    /// THERE IS EXACTLY ONE DERIVATION OF THE WIDTH RULE HERE, INSIDE THE LOOKUP.
+    /// Deriving the width locally FROM Float32/Float64 AND THEN consulting the
+    /// lookup would state the rule twice: the local narrowing admits only widths
+    /// the lookup always accepts, so the lookup's <c>false</c> branch becomes
+    /// unreachable and the two copies invite disagreement. Delegating outright
+    /// lets the lookup decide, which is what makes the delegation claimed above
+    /// literally true rather than aspirational.
+    /// </para>
+    /// <para>
+    /// NON-FLOAT LOCATIONS PASS THROUGH UNTOUCHED. The lookup answers
+    /// <see langword="false"/> for integers, structures, arrays, views and
+    /// handles alike, so this pass leaves their operands untouched.
+    /// </para>
+    /// <para>
+    /// A FLOAT WITH NO INTEGER COUNTERPART (HALF) THROWS. That is the deliberate
+    /// polarity of <see cref="AtomicBitCast"/>: a float is lowered or diagnosed,
+    /// never handed to the integer path. <c>Half</c> satisfies the constraints on
+    /// <c>Atomic.MakeAtomic&lt;T&gt;</c>, so such a kernel meets the diagnostic
+    /// rather than a corrupted exchange.
+    /// </para>
+    /// </remarks>
     private static (Value CastPtr, Value CastValue, bool Bitcast)
         BitCastForAtomic(
         BasicBlockTransform preHeader,
         Location location,
+        string operation,
         Value targetPtr,
         Value value)
     {
-        var elemType = ((PointerType)targetPtr.Type).ElementType;
-        var bvt = elemType.BasicValueType;
-        if (bvt != BasicValueType.Float32 && bvt != BasicValueType.Float64)
+        // Sole width derivation: the lookup decides whether this location is an
+        // emulatable float. Anything else — integer, structure, array, view,
+        // handle — answers false and leaves the operand untouched.
+        if (!AtomicBitCast.TryGetIntegerCounterpart(
+                preHeader, location, operation, targetPtr,
+                out var intElem, out _))
+        {
             return (targetPtr, value, false);
+        }
 
-        var intBvt = bvt == BasicValueType.Float32
-            ? BasicValueType.Int32
-            : BasicValueType.Int64;
-        var intElem = preHeader.ModuleBuilder.GetPrimitiveType(intBvt);
         // CreatePointerCast takes the target ELEMENT type (it wraps it in a
         // PointerType internally, preserving the source address space).
         var castPtr = preHeader.CreatePointerCast(

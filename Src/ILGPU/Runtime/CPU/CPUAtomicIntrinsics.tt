@@ -98,9 +98,9 @@ public static class CPUAtomicIntrinsics
 <# } /* end type foreach */ #>
     #region Unsigned Comparisons (Boxed)
 
-<# foreach (var ti in new[] { 0, 1 }) {
-       var t = types[ti];
-       var u = t.Name == "int" ? "uint" : "ulong"; #>
+<# foreach (var pair in SignedUnsignedPairs(types)) {
+       var t = pair.Signed;
+       var u = pair.Unsigned.Name; #>
     // <#= t.Region #> bit patterns viewed as <#= u #>: Min/Max compare
     // unsigned while the arrays stay <#= t.Name #>[].
 <#     foreach (var op in ops) {
@@ -180,6 +180,69 @@ public static class CPUAtomicIntrinsics
     #endregion
 }
 <#+
+/// <summary>
+/// A signed type paired with the UNSIGNED VIEW of the same bit width.
+/// Pairing is stated EXPLICITLY rather than derived from a positional index
+/// or inferred by sniffing the type name, so reordering or extending the
+/// <c>types</c> table cannot silently repoint a Min/Max twin at the wrong
+/// partner.
+/// </summary>
+class SignedUnsignedPair
+{
+    public TypeEntry Signed { get; }
+    public TypeEntry Unsigned { get; }
+
+    public SignedUnsignedPair(TypeEntry signed, TypeEntry unsigned)
+    {
+        Signed   = signed;
+        Unsigned = unsigned;
+    }
+}
+
+/// <summary>
+/// Builds the signed/unsigned views by looking each partner up BY NAME.
+/// Throws if a claimed partner is absent, so a renamed or dropped entry
+/// fails loudly at generation time instead of emitting a mispaired twin.
+/// </summary>
+static List<SignedUnsignedPair> SignedUnsignedPairs(TypeEntry[] candidates)
+{
+    // EAGER MATERIALISATION, NOT LAZY. Yielding each pair validated only the
+    // pair the CONSUMER pulled next, so a template that abandoned the sequence
+    // early would silently skip the second pair's lookup. Building the list up
+    // front validates every pair before any of it is emitted.
+    var pairs = new List<SignedUnsignedPair>(2);
+    pairs.Add(MakePair(candidates, "int",  "uint"));
+    pairs.Add(MakePair(candidates, "long", "ulong"));
+    return pairs;
+
+    static SignedUnsignedPair MakePair(
+        TypeEntry[] all, string signedName, string unsignedName)
+    {
+        TypeEntry signed = null, unsigned = null;
+        foreach (var candidate in all)
+        {
+            if (candidate.Name == signedName)   signed   = candidate;
+            if (candidate.Name == unsignedName) unsigned = candidate;
+        }
+
+        // Validate BOTH partners in ONE pass. The previous form interpolated two
+        // conditional fragments and TrimEnd'd the joined result, which could only
+        // strip a TRAILING space: when just the UNSIGNED partner was missing, the
+        // surviving signed clause contributed "missing 'int' " with its interior
+        // space intact, leaving a dangling blank before the closing quote.
+        var missing = new List<string>(2);
+        if (signed is null)   missing.Add($"'{signedName}'");
+        if (unsigned is null) missing.Add($"'{unsignedName}'");
+
+        if (missing.Count > 0)
+            throw new System.InvalidOperationException(
+                $"Cannot pair '{signedName}'/'{unsignedName}': " +
+                $"missing {string.Join(" and ", missing)}.");
+
+        return new SignedUnsignedPair(signed, unsigned);
+    }
+}
+
 class TypeEntry
 {
     public string Name;
