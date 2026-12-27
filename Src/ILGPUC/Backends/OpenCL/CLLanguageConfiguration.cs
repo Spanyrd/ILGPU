@@ -79,6 +79,16 @@ sealed class CLLanguageConfiguration(CLVendor vendor = CLVendor.Intel) : Languag
         };
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// OpenCL C's <c>long</c> is 64 bits on every host, unlike the host C++ type
+    /// of the same name, so this backend spells Int64 as <c>long</c> and its
+    /// literals with the matching <c>L</c> suffix. Only non-negative constants
+    /// are affected: the negative branch of the base method still spells
+    /// <c>ULL</c>.
+    /// </remarks>
+    protected internal override string Int64DecimalSuffix => "L";
+
+    /// <inheritdoc/>
     public override string PointerSyntax => "*";
 
     /// <inheritdoc/>
@@ -153,6 +163,11 @@ sealed class CLLanguageConfiguration(CLVendor vendor = CLVendor.Intel) : Languag
         // kernels are already gated by the BackendCapability.Float64
         // skip path on devices that lack the extension.
         yield return "#pragma OPENCL EXTENSION cl_khr_fp64 : enable";
+        // 64-bit atomics, including atom_cmpxchg on long and ulong, belong to
+        // this extension. Enabled unconditionally, mirroring cl_khr_fp64: an
+        // implementation lacking it warns rather than fails, and the intrinsic
+        // emitter only references it when a 64-bit atomic is requested.
+        yield return "#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable";
         yield return "#pragma OPENCL EXTENSION cl_khr_subgroups : enable";
         if (vendor == CLVendor.Intel)
             yield return "#pragma OPENCL EXTENSION cl_intel_subgroups : enable";

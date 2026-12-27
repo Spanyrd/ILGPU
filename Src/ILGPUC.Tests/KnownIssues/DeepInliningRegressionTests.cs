@@ -38,44 +38,52 @@ public sealed class DeepInliningRegressionTests : BackendTestBase
     {
     }
 
+    // Each kernel is pinned twice. Source generation needs no toolchain and is
+    // what detects an unregistered block, so it is a plain Fact that runs on every
+    // host. The native compile is a SkippableFact: BackendTestBase reports an
+    // absent Metal toolchain by throwing SkipException, which xUnit would count
+    // as a failure under a plain Fact.
+
     /// <summary>
     /// A kernel whose body folds several helper calls into one expression drives
     /// the inliner into a deep chaining history. The merge that reunites the
     /// folded arms must cite only blocks the seal actually registered.
     /// </summary>
-    [SkippableFact]
-    public Task ComplexCombination_KernelCompilesWithoutOrphanBlocks()
-    {
-        var kernel = GetKernel(
-            typeof(DeepInliningKernels),
-            nameof(DeepInliningKernels.ComplexCombinationKernel));
+    [Fact]
+    public void ComplexCombination_SourceGeneratesWithoutOrphanBlocks() =>
+        AssertSourceGenerationSucceeds(ComplexCombination);
 
-        return CompileAndRequireSuccess(kernel);
-    }
+    /// <summary>
+    /// The source emitted for the folded-helper kernel also passes the native
+    /// compiler.
+    /// </summary>
+    [SkippableFact]
+    public Task ComplexCombination_KernelCompilesWithoutOrphanBlocks() =>
+        AssertNativeCompilationSucceeds(ComplexCombination);
 
     /// <summary>
     /// Three levels of nested helper calls, deep enough that a missed block
     /// registration surfaces as a phi citing a block no successor list names.
     /// </summary>
-    [SkippableFact]
-    public Task TripleNested_KernelCompilesWithoutOrphanBlocks()
-    {
-        var kernel = GetKernel(
-            typeof(DeepInliningKernels),
-            nameof(DeepInliningKernels.TripleNestedKernel));
-
-        return CompileAndRequireSuccess(kernel);
-    }
+    [Fact]
+    public void TripleNested_SourceGeneratesWithoutOrphanBlocks() =>
+        AssertSourceGenerationSucceeds(TripleNested);
 
     /// <summary>
-    /// Runs both halves of the pipeline the bug corrupted: source generation,
-    /// which is where an unregistered block shows up as a dangling phi, and the
-    /// native compile of the emitted source.
+    /// The source emitted for the nested-helper kernel also passes the native
+    /// compiler.
     /// </summary>
-    private async Task CompileAndRequireSuccess(MethodInfo kernel)
-    {
-        AssertSourceGenerationSucceeds(kernel);
+    [SkippableFact]
+    public Task TripleNested_KernelCompilesWithoutOrphanBlocks() =>
+        AssertNativeCompilationSucceeds(TripleNested);
 
-        await AssertNativeCompilationSucceeds(kernel);
-    }
+    private MethodInfo ComplexCombination =>
+        GetKernel(
+            typeof(DeepInliningKernels),
+            nameof(DeepInliningKernels.ComplexCombinationKernel));
+
+    private MethodInfo TripleNested =>
+        GetKernel(
+            typeof(DeepInliningKernels),
+            nameof(DeepInliningKernels.TripleNestedKernel));
 }

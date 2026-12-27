@@ -113,37 +113,49 @@ abstract class LanguageConfiguration
 
     /// <summary>
     /// Formats an Int64 constant for emission in target source code.
-    /// Non-negative values use a suffixed decimal literal (<c>NL</c>).
+    /// Non-negative values use a suffixed decimal literal whose suffix comes from
+    /// <see cref="Int64DecimalSuffix"/>. The DEFAULT suffix is <c>LL</c>, chosen
+    /// over <c>L</c> deliberately: CUDA and HIP compile as C++, where a small
+    /// <c>L</c> literal such as <c>5L</c> has type <c>long</c>, which is 32 bits
+    /// on LLP64 hosts (Windows), so arithmetic on two such constants can wrap at
+    /// 32 bits. <c>LL</c> is 64-bit for every value. OPENCL OVERRIDES THE SUFFIX TO
+    /// <c>L</c>: OpenCL C's <c>long</c> is 64 bits on every host, so <c>L</c> is
+    /// the suffix matching the type that backend stores Int64 in.
     /// Negative values carry a bit pattern with the high bit set, which no
     /// signed decimal literal can denote; they are emitted as a cast of an
     /// unsigned 64-bit hex literal (<c>(T)0x...ULL</c>): the ULL suffix
     /// preserves the full 64-bit pattern and the cast converts it back to the
     /// target's signed 64-bit type. The cast target is taken from
     /// <see cref="GetPrimitiveTypeName(BasicValueType)"/> rather than hardcoded
-    /// to <c>long</c>,
-    /// because the C-family targets disagree on that spelling: CUDA and HIP name
-    /// Int64 <c>long long</c>, and OpenCL's <c>long</c> narrows to 32 bits on
-    /// Windows. Naming the type the backend itself stores Int64 in guarantees the
-    /// converted expression has the width the declaration promises wherever the
-    /// backend's own spelling is wide enough. Residual limitation: OpenCL's
-    /// configuration also spells Int64 as <c>long</c>, so on Windows (LLP64,
-    /// where <c>long</c> is 32 bits) the hook resolves back to the narrow
-    /// spelling — the hex-<c>ULL</c> literal mitigates parsing of the constant
-    /// itself, but the cast target there remains narrow. No Windows-OpenCL
-    /// target is exercised by this repo. The default
-    /// suits the C-family targets that accept an <c>ULL</c> suffix (CUDA, HIP,
-    /// OpenCL); the CPU backend overrides with C#-specific
-    /// <c>unchecked</c>/<c>UL</c> syntax, and Metal overrides because MSL
-    /// defines no <c>ULL</c> suffix at all.
+    /// to <c>long</c>, because the C-family targets disagree on that spelling:
+    /// CUDA and HIP name Int64 <c>long long</c>, and OpenCL names it
+    /// <c>long</c>. The default suits the C-family targets that accept an
+    /// <c>ULL</c> suffix (CUDA, HIP, OpenCL); the CPU backend overrides with
+    /// C#-specific <c>unchecked</c>/<c>UL</c> syntax, and Metal overrides because
+    /// MSL defines no <c>ULL</c> suffix at all. Those two subclasses replace the
+    /// WHOLE method, so neither consults <see cref="Int64DecimalSuffix"/>.
+    /// The negative arm here does not consult it either: OpenCL therefore pairs
+    /// <c>L</c> on non-negative values with <c>ULL</c> on negative bit patterns.
     /// </summary>
     public virtual string FormatInt64Constant(long value)
     {
         if (value >= 0)
-            return value.ToString() + "L";
+            return value.ToString() + Int64DecimalSuffix;
 
         return "(" + GetPrimitiveTypeName(BasicValueType.Int64) + ")0x" +
                ((ulong)value).ToString("X16") + "ULL";
     }
+
+    /// <summary>
+    /// Gets the decimal-literal suffix appended to a NON-NEGATIVE Int64 constant.
+    /// Default <c>LL</c>, which is guaranteed at least 64 bits on every C-family
+    /// target. Per-configuration because the Int64 type differs: OpenCL C spells
+    /// it <c>long</c>, so its configuration answers <c>L</c>. Consulted only by
+    /// the BASE
+    /// <see cref="FormatInt64Constant"/>; the CPU and Metal overrides replace the
+    /// entire method and ignore this property.
+    /// </summary>
+    protected internal virtual string Int64DecimalSuffix => "LL";
 
     /// <summary>
     /// Returns true if the target language has a construct that disables constant
